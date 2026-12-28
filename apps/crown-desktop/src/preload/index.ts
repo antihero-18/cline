@@ -1,12 +1,27 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
 	BootstrapState,
+	ChatMessage,
 	CrownApi,
+	EngineEvent,
+	ModelSelection,
+	OpenedProject,
 	OpenProjectResult,
+	ProjectSession,
+	ProviderKeyStatus,
+	ProviderModels,
 	ThemePreference,
 	ThemeState,
 } from "../shared/api";
-import { SHELL_CHANNELS } from "../shared/channels";
+import {
+	ENGINE_EVENT_CHANNELS,
+	ENGINE_REQUEST_CHANNELS,
+	SHELL_CHANNELS,
+} from "../shared/channels";
+
+const EVENT_NAMES = Object.keys(ENGINE_EVENT_CHANNELS) as Array<
+	keyof typeof ENGINE_EVENT_CHANNELS
+>;
 
 const api: CrownApi = {
 	bootstrap: () =>
@@ -37,6 +52,75 @@ const api: CrownApi = {
 			SHELL_CHANNELS.openRecentProject,
 			path,
 		) as Promise<OpenProjectResult>,
+
+	listProviderKeys: () =>
+		ipcRenderer.invoke(SHELL_CHANNELS.providersList) as Promise<
+			ProviderKeyStatus[]
+		>,
+
+	saveProviderKey: (providerId, apiKey) =>
+		ipcRenderer.invoke(SHELL_CHANNELS.providerSaveKey, {
+			providerId,
+			apiKey,
+		}) as Promise<ProviderKeyStatus>,
+
+	removeProviderKey: (providerId) =>
+		ipcRenderer.invoke(SHELL_CHANNELS.providerRemoveKey, {
+			providerId,
+		}) as Promise<ProviderKeyStatus>,
+
+	listModels: () =>
+		ipcRenderer.invoke(SHELL_CHANNELS.modelsList) as Promise<ProviderModels[]>,
+
+	openProject: (path: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.openProject, {
+			path,
+		}) as Promise<OpenedProject>,
+
+	listSessions: (projectPath: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.listSessions, {
+			projectPath,
+		}) as Promise<ProjectSession[]>,
+
+	readMessages: (sessionId: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.readMessages, {
+			sessionId,
+		}) as Promise<ChatMessage[]>,
+
+	startSession: (projectPath: string, model?: ModelSelection) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.startSession, {
+			projectPath,
+			...(model
+				? { providerId: model.providerId, modelId: model.modelId }
+				: {}),
+		}) as Promise<{ sessionId: string }>,
+
+	send: (sessionId: string, text: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.send, {
+			sessionId,
+			text,
+		}) as Promise<void>,
+
+	abort: (sessionId: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.abort, {
+			sessionId,
+		}) as Promise<void>,
+
+	onEngineEvent: (listener) => {
+		const handlers = EVENT_NAMES.map((name) => {
+			const channel = ENGINE_EVENT_CHANNELS[name];
+			const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+				listener({ type: name, ...(payload as object) } as EngineEvent);
+			};
+			ipcRenderer.on(channel, handler);
+			return { channel, handler };
+		});
+		return () => {
+			for (const { channel, handler } of handlers) {
+				ipcRenderer.removeListener(channel, handler);
+			}
+		};
+	},
 };
 
 contextBridge.exposeInMainWorld("crown", api);

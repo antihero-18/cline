@@ -9,7 +9,12 @@ export default defineConfig({
 	main: {
 		plugins: [externalizeDepsPlugin()],
 		build: {
-			rollupOptions: { input: `${root}src/main/index.ts` },
+			rollupOptions: {
+				input: {
+					index: `${root}src/main/index.ts`,
+					engine: `${root}src/engine/index.ts`,
+				},
+			},
 		},
 	},
 	preload: {

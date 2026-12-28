@@ -14,6 +14,9 @@
 		"lint": "bunx biome check ."
 	},
 	"dependencies": {
+		"@cline/core": "workspace:*",
+		"@cline/llms": "workspace:*",
+		"@cline/shared": "workspace:*",
 		"@fontsource-variable/geist": "^6.0.1",
 		"@fontsource-variable/geist-mono": "^6.0.1",
 		"@radix-ui/react-slot": "^1.5.6",
@@ -22,6 +25,7 @@
 		"lucide-react": "^1.96.0",
 		"react": "^19.3.1",
 		"react-dom": "^19.3.1",
+		"react-markdown": "^10.1.0",
 		"tailwind-merge": "^3.7.3",
 		"zod": "^4.6.7"
 	},

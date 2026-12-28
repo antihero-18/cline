@@ -1,3 +1,5 @@
+import type { ProviderId } from "./providers";
+
 export type ThemePreference = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 
@@ -28,6 +30,89 @@ export interface OpenProjectResult {
 	recents: RecentProject[];
 }
 
+export interface ProviderKeyStatus {
+	providerId: ProviderId;
+	hasKey: boolean;
+}
+
+export interface ModelOption {
+	id: string;
+	name: string;
+}
+
+export interface ProviderModels {
+	providerId: ProviderId;
+	label: string;
+	defaultModelId: string;
+	models: ModelOption[];
+}
+
+export interface ProjectSession {
+	sessionId: string;
+	title: string;
+	updatedAt: string;
+	startedAt: string;
+}
+
+export interface OpenedProject {
+	projectPath: string;
+	sessions: ProjectSession[];
+}
+
+export interface ModelSelection {
+	providerId: ProviderId;
+	modelId: string;
+}
+
+export interface ChatToolActivity {
+	callId: string;
+	toolName: string;
+	input: unknown;
+	output?: unknown;
+	status: "running" | "done" | "error";
+	isError?: boolean;
+}
+
+export interface ChatMessage {
+	id: string;
+	role: "user" | "assistant";
+	text: string;
+	tools?: ChatToolActivity[];
+}
+
+export type EngineEvent =
+	| {
+			type: "textDelta";
+			sessionId: string;
+			messageId: string;
+			text: string;
+	  }
+	| {
+			type: "toolStarted";
+			sessionId: string;
+			callId: string;
+			toolName: string;
+			input: unknown;
+	  }
+	| {
+			type: "toolFinished";
+			sessionId: string;
+			callId: string;
+			toolName: string;
+			result: unknown;
+			isError: boolean;
+	  }
+	| {
+			type: "error";
+			sessionId?: string;
+			message: string;
+	  }
+	| {
+			type: "turnFinished";
+			sessionId: string;
+			stopReason?: string;
+	  };
+
 /** The only API the renderer can call. It never exposes Node, the file system or secrets. */
 export interface CrownApi {
 	bootstrap(): Promise<BootstrapState>;
@@ -35,4 +120,23 @@ export interface CrownApi {
 	onThemeChanged(listener: (theme: ThemeState) => void): () => void;
 	openProjectDialog(): Promise<OpenProjectResult>;
 	openRecentProject(path: string): Promise<OpenProjectResult>;
+
+	listProviderKeys(): Promise<ProviderKeyStatus[]>;
+	saveProviderKey(
+		providerId: ProviderId,
+		apiKey: string,
+	): Promise<ProviderKeyStatus>;
+	removeProviderKey(providerId: ProviderId): Promise<ProviderKeyStatus>;
+	listModels(): Promise<ProviderModels[]>;
+
+	openProject(path: string): Promise<OpenedProject>;
+	listSessions(projectPath: string): Promise<ProjectSession[]>;
+	readMessages(sessionId: string): Promise<ChatMessage[]>;
+	startSession(
+		projectPath: string,
+		model?: ModelSelection,
+	): Promise<{ sessionId: string }>;
+	send(sessionId: string, text: string): Promise<void>;
+	abort(sessionId: string): Promise<void>;
+	onEngineEvent(listener: (event: EngineEvent) => void): () => void;
 }

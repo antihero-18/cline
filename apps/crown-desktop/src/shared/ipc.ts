@@ -1,24 +1,52 @@
 import { z } from "zod";
 import type { ResolvedTheme, ThemePreference } from "./api";
+import { CROWN_PROVIDER_IDS } from "./providers";
 
 export const themePreferenceSchema = z.enum(["system", "light", "dark"]);
 export const resolvedThemeSchema = z.enum(["light", "dark"]);
 export const projectPathSchema = z.string().min(1).max(4096);
 export const sessionIdSchema = z.string().min(1).max(128);
 export const messageIdSchema = z.string().min(1).max(128);
+export const providerIdSchema = z.enum(
+	CROWN_PROVIDER_IDS as [string, ...string[]],
+);
+export const apiKeySchema = z
+	.string()
+	.min(1)
+	.max(4096)
+	.refine((value) => value.trim().length > 0, "API key is empty");
+export const modelSelectionSchema = z.strictObject({
+	providerId: providerIdSchema,
+	modelId: z.string().min(1).max(256),
+});
+
+export const saveProviderKeySchema = z.strictObject({
+	providerId: providerIdSchema,
+	apiKey: apiKeySchema,
+});
+export const providerIdPayloadSchema = z.strictObject({
+	providerId: providerIdSchema,
+});
+
+export const createSessionPayloadSchema = z.strictObject({
+	projectPath: projectPathSchema,
+	providerId: providerIdSchema.optional(),
+	modelId: z.string().min(1).max(256).optional(),
+});
+export const sendPayloadSchema = z.strictObject({
+	sessionId: sessionIdSchema,
+	text: z.string().min(1).max(200_000),
+});
 
 export type { ThemePreference, ResolvedTheme };
 
-// Engine request payloads. They are parsed on the receiving side in later phases.
+// Engine request payloads. They are parsed on the receiving side in main and again in the engine.
 export const engineRequestSchemas = {
 	openProject: z.strictObject({ path: projectPathSchema }),
 	listSessions: z.strictObject({ projectPath: projectPathSchema }),
 	readMessages: z.strictObject({ sessionId: sessionIdSchema }),
-	startSession: z.strictObject({ projectPath: projectPathSchema }),
-	send: z.strictObject({
-		sessionId: sessionIdSchema,
-		text: z.string().min(1).max(200_000),
-	}),
+	startSession: createSessionPayloadSchema,
+	send: sendPayloadSchema,
 	abort: z.strictObject({ sessionId: sessionIdSchema }),
 	setMode: z.strictObject({
 		sessionId: sessionIdSchema,

@@ -26,6 +26,7 @@ export default function App() {
 	});
 	const [appInfo, setAppInfo] = useState<AppInfo>({ version: "" });
 	const [error, setError] = useState<string | null>(null);
+	const [newTaskSignal, setNewTaskSignal] = useState(0);
 
 	useEffect(() => {
 		let active = true;
@@ -103,6 +104,7 @@ export default function App() {
 	}, []);
 
 	const newTask = useCallback(() => {
+		setNewTaskSignal((value) => value + 1);
 		setView("workspace");
 	}, []);
 
@@ -143,9 +145,10 @@ export default function App() {
 	if (view === "workspace" && project) {
 		return (
 			<WorkspaceScreen
+				key={project.path}
 				project={project}
+				newTaskSignal={newTaskSignal}
 				onOpenSettings={openSettings}
-				onNewTask={newTask}
 			/>
 		);
 	}

@@ -1,5 +1,9 @@
 import { app, BrowserWindow, nativeTheme } from "electron";
+import { startEngineBridge } from "./engine-bridge";
+import { registerEngineIpc } from "./engine-ipc";
 import { applyCrownDataEnvironment } from "./paths";
+import { registerProviderIpc } from "./provider-ipc";
+import { createProviderService } from "./providers";
 import { guardWebContents, lockDownSession } from "./security";
 import { loadSettings } from "./settings";
 import { registerShellIpc } from "./shell-ipc";
@@ -14,6 +18,10 @@ app.whenReady().then(async () => {
 	const settings = await loadSettings(paths.crownDir);
 	const shell = registerShellIpc(paths.crownDir, settings);
 	nativeTheme.on("updated", shell.onNativeThemeUpdated);
+	registerProviderIpc(createProviderService());
+	const engine = startEngineBridge();
+	registerEngineIpc(engine);
+	app.on("before-quit", () => engine.dispose());
 
 	const theme =
 		settings.theme === "system"

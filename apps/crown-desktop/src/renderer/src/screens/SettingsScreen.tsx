@@ -1,6 +1,6 @@
 import type { AppInfo, ThemePreference, ThemeState } from "@shared/api";
-import { CROWN_PROVIDERS } from "@shared/providers";
 import { ArrowLeft, GitBranch, Monitor, Moon, Sun } from "lucide-react";
+import { ProviderKeysSection } from "@/components/ProviderKeysSection";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 
@@ -53,24 +53,7 @@ export function SettingsScreen({
 						>
 							Models
 						</h2>
-						<p className="mt-1 text-muted-foreground">
-							Add an API key to start.
-						</p>
-						<ul className="mt-4 divide-y divide-border rounded-xl border border-border bg-surface">
-							{CROWN_PROVIDERS.map((provider) => (
-								<li
-									key={provider.id}
-									className="flex items-center justify-between gap-4 px-4 py-3"
-								>
-									<span className="font-medium text-foreground">
-										{provider.label}
-									</span>
-									<span className="text-[12px] text-muted-foreground">
-										Not set
-									</span>
-								</li>
-							))}
-						</ul>
+						<ProviderKeysSection />
 					</section>
 
 					<section aria-labelledby="github-heading">

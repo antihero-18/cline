@@ -3,6 +3,7 @@ import {
 	engineEventSchemas,
 	engineRequestSchemas,
 	projectPathSchema,
+	saveProviderKeySchema,
 	themePreferenceSchema,
 } from "../src/shared/ipc";
 
@@ -55,6 +56,46 @@ describe("IPC validation", () => {
 			engineRequestSchemas.setMode.parse({ sessionId: "s1", mode: "act" }).mode,
 		).toBe("act");
 		expect(engineRequestSchemas.githubSignIn.parse({})).toEqual({});
+	});
+
+	test("validates provider key requests", () => {
+		expect(
+			saveProviderKeySchema.safeParse({ providerId: "anthropic", apiKey: "x" })
+				.success,
+		).toBe(true);
+		expect(
+			saveProviderKeySchema.safeParse({
+				providerId: "anthropic",
+				apiKey: "   ",
+			}).success,
+		).toBe(false);
+		expect(
+			saveProviderKeySchema.safeParse({ providerId: "cline", apiKey: "x" })
+				.success,
+		).toBe(false);
+		expect(
+			saveProviderKeySchema.safeParse({
+				providerId: "anthropic",
+				apiKey: "x",
+				extra: true,
+			}).success,
+		).toBe(false);
+	});
+
+	test("validates session start model fields", () => {
+		expect(
+			engineRequestSchemas.startSession.safeParse({
+				projectPath: "/tmp/demo",
+				providerId: "anthropic",
+				modelId: "claude-sonnet-5-5",
+			}).success,
+		).toBe(true);
+		expect(
+			engineRequestSchemas.startSession.safeParse({
+				projectPath: "/tmp/demo",
+				providerId: "made-up",
+			}).success,
+		).toBe(false);
 	});
 
 	test("refuses malformed engine events", () => {

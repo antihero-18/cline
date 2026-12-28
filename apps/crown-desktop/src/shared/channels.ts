@@ -5,9 +5,13 @@ export const SHELL_CHANNELS = {
 	themeChanged: "crown:shell:theme-changed",
 	openProjectDialog: "crown:shell:open-project-dialog",
 	openRecentProject: "crown:shell:open-recent-project",
+	providersList: "crown:shell:providers-list",
+	providerSaveKey: "crown:shell:provider-save-key",
+	providerRemoveKey: "crown:shell:provider-remove-key",
+	modelsList: "crown:shell:models-list",
 } as const;
 
-// Engine messages for later phases. Names are fixed here so main, preload and renderer agree.
+// Engine messages. Requests are renderer -> main -> engine. Events are engine -> main -> renderer.
 export const ENGINE_REQUEST_CHANNELS = {
 	openProject: "crown:engine:open-project",
 	listSessions: "crown:engine:list-sessions",
