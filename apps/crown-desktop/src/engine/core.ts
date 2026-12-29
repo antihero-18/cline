@@ -6,6 +6,7 @@ import {
 	ProviderSettingsManager,
 } from "@cline/core";
 import { getModelsForProvider, getProvider } from "@cline/llms";
+import type { MessageWithMetadata } from "@cline/shared";
 import type {
 	ChatMessage,
 	ModelSelection,
@@ -23,6 +24,13 @@ import { toChatMessages } from "./transcript";
 
 export type EngineEventSink = (name: EngineEventName, payload: unknown) => void;
 
+interface LiveSessionModel {
+	providerId: ProviderId;
+	modelId: string;
+}
+
+type StoredMessage = MessageWithMetadata;
+
 export interface CrownEngine {
 	openProject(path: string): Promise<OpenedProject>;
 	listSessions(projectPath: string): Promise<ProjectSession[]>;
@@ -32,7 +40,11 @@ export interface CrownEngine {
 		providerId?: string;
 		modelId?: string;
 	}): Promise<{ sessionId: string }>;
-	send(sessionId: string, text: string): Promise<void>;
+	send(
+		sessionId: string,
+		text: string,
+		selection?: ModelSelection,
+	): Promise<void>;
 	abort(sessionId: string): Promise<void>;
 	dispose(): Promise<void>;
 }
@@ -77,6 +89,8 @@ class CrownEngineImpl implements CrownEngine {
 	private toolCounter = 0;
 	private readonly currentMessageIds = new Map<string, string>();
 	private readonly activeSends = new Map<string, ActiveSend>();
+	private readonly liveSessions = new Map<string, LiveSessionModel>();
+	private readonly modelNames = new Map<string, Map<string, string>>();
 
 	constructor(private readonly options: CrownEngineOptions) {}
 
@@ -272,10 +286,52 @@ class CrownEngineImpl implements CrownEngine {
 		return sessions;
 	}
 
+	private knownProviderId(providerId: string): ProviderId {
+		const known = CROWN_PROVIDERS.find((item) => item.id === providerId);
+		if (!known) {
+			throw new Error(`Unknown provider: ${providerId}`);
+		}
+		return known.id;
+	}
+
+	/** Model display name from the catalog. Falls back to the model id. */
+	private async modelName(
+		providerId: ProviderId,
+		modelId: string,
+	): Promise<string> {
+		let names = this.modelNames.get(providerId);
+		if (!names) {
+			names = new Map();
+			try {
+				const models = await getModelsForProvider(providerId, {
+					filter: "chat",
+				});
+				for (const model of Object.values(models)) {
+					names.set(model.id, model.name ?? model.id);
+				}
+			} catch {
+				// Fall back to the model id.
+			}
+			this.modelNames.set(providerId, names);
+		}
+		return names.get(modelId) ?? modelId;
+	}
+
 	async readMessages(sessionId: string): Promise<ChatMessage[]> {
 		const core = await this.getCore();
 		const raw = await core.readMessages(sessionId);
-		return toChatMessages(sessionId, raw);
+		const messages = toChatMessages(sessionId, raw);
+		await Promise.all(
+			messages.map(async (message) => {
+				if (message.model) {
+					message.model.modelName = await this.modelName(
+						message.model.providerId,
+						message.model.modelId,
+					);
+				}
+			}),
+		);
+		return messages;
 	}
 
 	async startSession(input: {
@@ -283,15 +339,16 @@ class CrownEngineImpl implements CrownEngine {
 		providerId?: string;
 		modelId?: string;
 	}): Promise<{ sessionId: string }> {
-		const providerId = (input.providerId ??
-			this.defaultSelection().providerId) as string;
-		const label = providerLabel(providerId);
+		const providerId = this.knownProviderId(
+			input.providerId ?? this.defaultSelection().providerId,
+		);
 		const stored = this.settings.getProviderSettings(providerId);
 		if (!stored?.apiKey?.trim()) {
-			throw new Error(`Add an ${label} API key in Settings to start.`);
+			throw new Error(
+				`Add an ${providerLabel(providerId)} API key in Settings to start.`,
+			);
 		}
-		const modelId =
-			input.modelId ?? (await this.defaultModelId(providerId as ProviderId));
+		const modelId = input.modelId ?? (await this.defaultModelId(providerId));
 		const core = await this.getCore();
 		const projectPath = resolve(input.projectPath);
 		const result = await core.start({
@@ -311,10 +368,123 @@ class CrownEngineImpl implements CrownEngine {
 				disableMcpSettingsTools: true,
 			},
 		});
+		this.liveSessions.set(result.sessionId, { providerId, modelId });
 		return { sessionId: result.sessionId };
 	}
 
-	async send(sessionId: string, text: string): Promise<void> {
+	/** The provider and model the next message in this session must use. */
+	private async targetModel(
+		sessionId: string,
+		selection?: ModelSelection,
+	): Promise<LiveSessionModel> {
+		if (selection) {
+			return {
+				providerId: this.knownProviderId(selection.providerId),
+				modelId: selection.modelId,
+			};
+		}
+		const live = this.liveSessions.get(sessionId);
+		if (live) {
+			return live;
+		}
+		const core = await this.getCore();
+		const record = await core.get(sessionId);
+		const recordProvider = record?.provider
+			? CROWN_PROVIDERS.find((item) => item.id === record.provider)
+			: undefined;
+		if (
+			recordProvider &&
+			this.settings.getProviderSettings(recordProvider.id)?.apiKey?.trim()
+		) {
+			return {
+				providerId: recordProvider.id,
+				modelId:
+					record?.model?.trim() ||
+					(await this.defaultModelId(recordProvider.id)),
+			};
+		}
+		const providerId = this.defaultSelection().providerId;
+		return { providerId, modelId: await this.defaultModelId(providerId) };
+	}
+
+	/**
+	 * Makes the engine session use the requested provider and model. A live
+	 * session is rebuilt with its saved history, like the CLI does on a model
+	 * change, so the new provider key, endpoint and model all apply. A session
+	 * loaded from disk is resumed with the new model. The session id is kept.
+	 */
+	private async ensureSessionModel(
+		sessionId: string,
+		providerId: ProviderId,
+		modelId: string,
+	): Promise<void> {
+		const stored = this.settings.getProviderSettings(providerId);
+		if (!stored?.apiKey?.trim()) {
+			throw new Error(
+				`Add an ${providerLabel(providerId)} API key in Settings to start.`,
+			);
+		}
+		const current = this.liveSessions.get(sessionId);
+		if (
+			current &&
+			current.providerId === providerId &&
+			current.modelId === modelId
+		) {
+			return;
+		}
+		const core = await this.getCore();
+		let initialMessages: StoredMessage[] = [];
+		if (current) {
+			initialMessages = await core
+				.readLiveMessages(sessionId)
+				.catch(() => [] as StoredMessage[]);
+		} else {
+			initialMessages = await core
+				.readMessages(sessionId)
+				.catch(() => [] as StoredMessage[]);
+		}
+		const record = await core.get(sessionId);
+		const projectPath = (record?.workspaceRoot || record?.cwd || "").trim();
+		if (!projectPath) {
+			throw new Error(
+				"Crown could not find the project folder for this session.",
+			);
+		}
+		const target = resolve(projectPath);
+		if (current) {
+			try {
+				await core.stop(sessionId);
+			} catch (error) {
+				this.logError(`stop before model switch failed (${sessionId})`, error);
+			}
+		}
+		await core.start({
+			source: "desktop",
+			interactive: true,
+			config: {
+				sessionId,
+				providerId,
+				modelId,
+				cwd: target,
+				workspaceRoot: target,
+				mode: "act",
+				// An empty prompt lets the engine build its standard prompt.
+				systemPrompt: "",
+				enableTools: true,
+				enableSpawnAgent: false,
+				enableAgentTeams: false,
+				disableMcpSettingsTools: true,
+			},
+			...(initialMessages.length > 0 ? { initialMessages } : {}),
+		});
+		this.liveSessions.set(sessionId, { providerId, modelId });
+	}
+
+	async send(
+		sessionId: string,
+		text: string,
+		selection?: ModelSelection,
+	): Promise<void> {
 		const core = await this.getCore();
 		const messageId = `msg-${++this.messageCounter}`;
 		this.currentMessageIds.set(sessionId, messageId);
@@ -346,6 +516,19 @@ class CrownEngineImpl implements CrownEngine {
 		let failure: unknown = null;
 		const run = (async (): Promise<"done"> => {
 			try {
+				const target = await this.targetModel(sessionId, selection);
+				await this.ensureSessionModel(
+					sessionId,
+					target.providerId,
+					target.modelId,
+				);
+				this.options.onEvent("turnStarted", {
+					sessionId,
+					providerId: target.providerId,
+					providerLabel: providerLabel(target.providerId),
+					modelId: target.modelId,
+					modelName: await this.modelName(target.providerId, target.modelId),
+				});
 				const session = await core.get(sessionId);
 				const existingTitle = session?.metadata?.title;
 				if (typeof existingTitle !== "string" || !existingTitle.trim()) {

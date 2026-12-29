@@ -73,14 +73,30 @@ export interface ChatToolActivity {
 	isError?: boolean;
 }
 
+export interface ChatTurnModel {
+	providerId: ProviderId;
+	providerLabel: string;
+	modelId: string;
+	modelName: string;
+}
+
 export interface ChatMessage {
 	id: string;
 	role: "user" | "assistant";
 	text: string;
 	tools?: ChatToolActivity[];
+	model?: ChatTurnModel;
 }
 
 export type EngineEvent =
+	| {
+			type: "turnStarted";
+			sessionId: string;
+			providerId: ProviderId;
+			providerLabel: string;
+			modelId: string;
+			modelName: string;
+	  }
 	| {
 			type: "textDelta";
 			sessionId: string;
@@ -136,7 +152,7 @@ export interface CrownApi {
 		projectPath: string,
 		model?: ModelSelection,
 	): Promise<{ sessionId: string }>;
-	send(sessionId: string, text: string): Promise<void>;
+	send(sessionId: string, text: string, model?: ModelSelection): Promise<void>;
 	abort(sessionId: string): Promise<void>;
 	onEngineEvent(listener: (event: EngineEvent) => void): () => void;
 }

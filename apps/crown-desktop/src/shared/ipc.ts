@@ -33,10 +33,18 @@ export const createSessionPayloadSchema = z.strictObject({
 	providerId: providerIdSchema.optional(),
 	modelId: z.string().min(1).max(256).optional(),
 });
-export const sendPayloadSchema = z.strictObject({
-	sessionId: sessionIdSchema,
-	text: z.string().min(1).max(200_000),
-});
+export const sendPayloadSchema = z
+	.strictObject({
+		sessionId: sessionIdSchema,
+		text: z.string().min(1).max(200_000),
+		providerId: providerIdSchema.optional(),
+		modelId: z.string().min(1).max(256).optional(),
+	})
+	.refine(
+		(value) =>
+			(value.providerId === undefined) === (value.modelId === undefined),
+		{ message: "Model selection is incomplete." },
+	);
 
 export type { ThemePreference, ResolvedTheme };
 
@@ -78,6 +86,13 @@ export type EngineRequestMethod = keyof typeof engineRequestSchemas;
 
 // Engine events sent from main to the renderer.
 export const engineEventSchemas = {
+	turnStarted: z.strictObject({
+		sessionId: sessionIdSchema,
+		providerId: providerIdSchema,
+		providerLabel: z.string().min(1).max(128),
+		modelId: z.string().min(1).max(256),
+		modelName: z.string().min(1).max(256),
+	}),
 	textDelta: z.strictObject({
 		sessionId: sessionIdSchema,
 		messageId: messageIdSchema,

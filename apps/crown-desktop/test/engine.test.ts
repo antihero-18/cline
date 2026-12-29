@@ -773,4 +773,207 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 			await engine.dispose();
 		}
 	}, 30_000);
+
+	test("switches model in the same chat and shows the model used for each turn", async () => {
+		const sampleValue = "crown-model-switch-value-0009";
+		const modelA = "claude-sonnet-5-5";
+		const modelB = "claude-opus-5-5";
+		const requests: Array<{ model: string; key: string }> = [];
+		const server = await startMockServer(async (req, res, body) => {
+			const model = String(JSON.parse(body || "{}").model ?? "");
+			requests.push({
+				model,
+				key: String(req.headers["x-api-key"] ?? ""),
+			});
+			if (model === modelA) {
+				res.writeHead(404, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						type: "error",
+						error: {
+							type: "not_found_error",
+							message: `model: ${modelA} not found`,
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end(await textResponse(["Model B ", "answered."]).text());
+		});
+		try {
+			storeProvider("anthropic", sampleValue, { baseUrl: server.url });
+			const events: CollectedEvent[] = [];
+			const engine = createCrownEngine({
+				onEvent: (name, payload) =>
+					events.push({
+						name,
+						payload: payload as Record<string, unknown>,
+					}),
+			});
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+				providerId: "anthropic",
+				modelId: modelA,
+			});
+			await engine.send(sessionId, "First question");
+
+			const firstStarted = events.find((event) => event.name === "turnStarted");
+			expect(firstStarted?.payload.providerId).toBe("anthropic");
+			expect(firstStarted?.payload.providerLabel).toBe("Anthropic");
+			expect(firstStarted?.payload.modelId).toBe(modelA);
+			expect(firstStarted?.payload.modelName).toBe("Claude Sonnet 5.5");
+			const firstError = events.find((event) => event.name === "error");
+			expect(String(firstError?.payload.message ?? "")).toContain(
+				`model: ${modelA} not found`,
+			);
+
+			events.length = 0;
+			await engine.send(sessionId, "Second question", {
+				providerId: "anthropic",
+				modelId: modelB,
+			});
+
+			expect(requests.map((request) => request.model)).toEqual([
+				modelA,
+				modelB,
+			]);
+			expect(requests.every((request) => request.key === sampleValue)).toBe(
+				true,
+			);
+			const secondStarted = events.find(
+				(event) => event.name === "turnStarted",
+			);
+			expect(secondStarted?.payload.modelId).toBe(modelB);
+			expect(secondStarted?.payload.modelName).toBe("Claude Opus 5.5");
+			expect(events.some((event) => event.name === "error")).toBe(false);
+			const answer = events
+				.filter((event) => event.name === "textDelta")
+				.map((event) => String(event.payload.text ?? ""))
+				.join("");
+			expect(answer).toContain("Model B answered.");
+			const finished = events.find((event) => event.name === "turnFinished");
+			expect(finished?.payload.stopReason).toBeUndefined();
+
+			const messages = await engine.readMessages(sessionId);
+			expect(
+				messages.some(
+					(message) =>
+						message.role === "assistant" && message.model?.modelId === modelB,
+				),
+			).toBe(true);
+			expect(JSON.stringify(events)).not.toContain(sampleValue);
+			await engine.dispose();
+		} finally {
+			await server.close();
+		}
+	}, 30_000);
+
+	test("uses the picker model and provider for a saved session after a restart", async () => {
+		const anthropicValue = "crown-saved-session-value-0010";
+		const nvidiaValue = "crown-saved-nvidia-value-0011";
+		const modelA = "claude-sonnet-5-5";
+		const nvidiaModel = "qwen/qwen4-35b-a3b";
+		const failing = await startMockServer((_req, res) => {
+			res.writeHead(404, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					type: "error",
+					error: {
+						type: "not_found_error",
+						message: `model: ${modelA} not found`,
+					},
+				}),
+			);
+		});
+		const nvidiaRequests: Array<{ model: string; auth: string }> = [];
+		const nvidiaServer = await startMockServer(async (req, res, body) => {
+			nvidiaRequests.push({
+				model: String(JSON.parse(body || "{}").model ?? ""),
+				auth: String(req.headers.authorization ?? ""),
+			});
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end(openAiSse(["Switched provider ", "answer."]));
+		});
+		try {
+			storeProvider("anthropic", anthropicValue, { baseUrl: failing.url });
+			storeProvider("nvidia", nvidiaValue, { baseUrl: nvidiaServer.url });
+
+			const firstEvents: CollectedEvent[] = [];
+			const first = createCrownEngine({
+				onEvent: (name, payload) =>
+					firstEvents.push({
+						name,
+						payload: payload as Record<string, unknown>,
+					}),
+			});
+			const { sessionId } = await first.startSession({
+				projectPath: projectDir,
+				providerId: "anthropic",
+				modelId: modelA,
+			});
+			await first.send(sessionId, "First question");
+			expect(firstEvents.some((event) => event.name === "error")).toBe(true);
+			await first.dispose();
+
+			// A new engine sees only the saved session, like after an app restart.
+			const restartedEvents: CollectedEvent[] = [];
+			const restarted = createCrownEngine({
+				onEvent: (name, payload) =>
+					restartedEvents.push({
+						name,
+						payload: payload as Record<string, unknown>,
+					}),
+			});
+			const opened = await restarted.openProject(projectDir);
+			expect(opened.sessions.map((session) => session.sessionId)).toContain(
+				sessionId,
+			);
+			await restarted.send(sessionId, "Second question", {
+				providerId: "nvidia",
+				modelId: nvidiaModel,
+			});
+
+			expect(nvidiaRequests.length).toBe(1);
+			expect(nvidiaRequests[0]?.model).toBe(nvidiaModel);
+			expect(nvidiaRequests[0]?.auth).toBe(`Bearer ${nvidiaValue}`);
+			const started = restartedEvents.find(
+				(event) => event.name === "turnStarted",
+			);
+			expect(started?.payload.providerId).toBe("nvidia");
+			expect(started?.payload.providerLabel).toBe("NVIDIA");
+			expect(started?.payload.modelId).toBe(nvidiaModel);
+			expect(started?.payload.modelName).toBe("Qwen4 35B-A3B");
+			const answer = restartedEvents
+				.filter((event) => event.name === "textDelta")
+				.map((event) => String(event.payload.text ?? ""))
+				.join("");
+			expect(answer).toContain("Switched provider answer.");
+			expect(restartedEvents.some((event) => event.name === "error")).toBe(
+				false,
+			);
+
+			const history = await restarted.readMessages(sessionId);
+			expect(
+				history.some(
+					(message) =>
+						message.role === "user" && message.text === "Second question",
+				),
+			).toBe(true);
+			expect(
+				history.some(
+					(message) =>
+						message.role === "assistant" &&
+						message.model?.modelId === nvidiaModel,
+				),
+			).toBe(true);
+			const eventsText = JSON.stringify(restartedEvents);
+			expect(eventsText).not.toContain(nvidiaValue);
+			expect(eventsText).not.toContain(anthropicValue);
+			await restarted.dispose();
+		} finally {
+			await failing.close();
+			await nvidiaServer.close();
+		}
+	}, 60_000);
 });

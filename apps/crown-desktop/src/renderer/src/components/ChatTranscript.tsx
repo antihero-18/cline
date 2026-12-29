@@ -53,9 +53,26 @@ export function ChatTranscript({
 
 	const visibleMessages = messages.filter((message) => {
 		if (message.role === "assistant") {
-			return message.text.trim().length > 0 || (message.tools?.length ?? 0) > 0;
+			return (
+				message.text.trim().length > 0 ||
+				(message.tools?.length ?? 0) > 0 ||
+				Boolean(message.model)
+			);
 		}
 		return true;
+	});
+
+	// Show the model name once per turn: on the first assistant message after
+	// a user message. A restored turn can hold several assistant messages.
+	let showModelNext = true;
+	const renderedMessages = visibleMessages.map((message) => {
+		if (message.role === "user") {
+			showModelNext = true;
+			return { message, showModel: false };
+		}
+		const showModel = showModelNext && Boolean(message.model);
+		if (showModel) showModelNext = false;
+		return { message, showModel };
 	});
 
 	if (visibleMessages.length === 0 && !running && !loadingSession) {
@@ -87,7 +104,7 @@ export function ChatTranscript({
 					Loading session…
 				</p>
 			) : null}
-			{visibleMessages.map((message) =>
+			{renderedMessages.map(({ message, showModel }) =>
 				message.role === "user" ? (
 					<div key={message.id} className="flex justify-end">
 						<div className="max-w-[85%] rounded-lg border border-border bg-surface px-3.5 py-2.5 text-[14px] leading-[1.55] whitespace-pre-wrap break-words text-foreground">
@@ -96,6 +113,11 @@ export function ChatTranscript({
 					</div>
 				) : (
 					<div key={message.id} className="flex flex-col gap-2">
+						{showModel && message.model ? (
+							<p className="text-[11px] text-muted-foreground">
+								{message.model.providerLabel} · {message.model.modelName}
+							</p>
+						) : null}
 						{message.tools && message.tools.length > 0 ? (
 							<div className="flex flex-col gap-1.5">
 								{message.tools.map((tool) => (

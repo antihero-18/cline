@@ -1,4 +1,5 @@
 import { applyCrownDataEnvironment } from "../main/paths";
+import type { ModelSelection } from "../shared/api";
 import type {
 	EngineToMainMessage,
 	MainToEngineMessage,
@@ -57,7 +58,16 @@ async function dispatch(
 				...(typeof args.modelId === "string" ? { modelId: args.modelId } : {}),
 			});
 		case "send":
-			await engine.send(args.sessionId as string, args.text as string);
+			await engine.send(
+				args.sessionId as string,
+				args.text as string,
+				typeof args.providerId === "string" && typeof args.modelId === "string"
+					? {
+							providerId: args.providerId as ModelSelection["providerId"],
+							modelId: args.modelId,
+						}
+					: undefined,
+			);
 			return null;
 		case "abort":
 			await engine.abort(args.sessionId as string);

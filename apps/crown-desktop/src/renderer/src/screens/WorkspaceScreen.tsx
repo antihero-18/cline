@@ -1,6 +1,7 @@
 import type {
 	ChatMessage,
 	ChatToolActivity,
+	ChatTurnModel,
 	ModelSelection,
 	ProjectSession,
 	ProviderKeyStatus,
@@ -195,6 +196,24 @@ export function WorkspaceScreen({
 			const sessionId =
 				typeof data.sessionId === "string" ? data.sessionId : undefined;
 
+			if (type === "turnStarted") {
+				if (sessionId && sessionId !== activeSessionRef.current) return;
+				const model: ChatTurnModel = {
+					providerId: data.providerId as ChatTurnModel["providerId"],
+					providerLabel: String(data.providerLabel ?? ""),
+					modelId: String(data.modelId ?? ""),
+					modelName: String(data.modelName ?? data.modelId ?? ""),
+				};
+				const id = streamingIdRef.current;
+				if (!id) return;
+				setMessages((prev) =>
+					prev.map((message) =>
+						message.id === id ? { ...message, model } : message,
+					),
+				);
+				return;
+			}
+
 			if (type === "textDelta") {
 				if (sessionId !== activeSessionRef.current) return;
 				const text = typeof data.text === "string" ? data.text : "";
@@ -309,6 +328,10 @@ export function WorkspaceScreen({
 				setError("Add an API key in Settings to start.");
 				return;
 			}
+			if (!selection) {
+				setError("Pick a model first.");
+				return;
+			}
 			setError(null);
 			setInput("");
 			stopRequestedRef.current = false;
@@ -324,9 +347,6 @@ export function WorkspaceScreen({
 			try {
 				let sessionId = activeSessionRef.current;
 				if (!sessionId) {
-					if (!selection) {
-						throw new Error("Pick a model first.");
-					}
 					const started = await window.crown.startSession(
 						project.path,
 						selection,
@@ -340,7 +360,9 @@ export function WorkspaceScreen({
 						return;
 					}
 				}
-				await window.crown.send(sessionId, text);
+				// The picker's current model applies to the next message in any
+				// session, including a saved one.
+				await window.crown.send(sessionId, text, selection);
 			} catch (err) {
 				setError(errorMessage(err));
 				setRunning(false);

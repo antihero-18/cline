@@ -95,10 +95,13 @@ const api: CrownApi = {
 				: {}),
 		}) as Promise<{ sessionId: string }>,
 
-	send: (sessionId: string, text: string) =>
+	send: (sessionId: string, text: string, model?: ModelSelection) =>
 		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.send, {
 			sessionId,
 			text,
+			...(model
+				? { providerId: model.providerId, modelId: model.modelId }
+				: {}),
 		}) as Promise<void>,
 
 	abort: (sessionId: string) =>
