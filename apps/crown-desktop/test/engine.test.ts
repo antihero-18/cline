@@ -7,10 +7,19 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import {
+	createServer,
+	type IncomingMessage,
+	type ServerResponse,
+} from "node:http";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ProviderSettingsManager } from "@cline/core";
+import { getProvider } from "@cline/llms";
 import { createCrownEngine } from "../src/engine/core";
 import { createProviderService } from "../src/main/providers";
+import { pickDefaultModelId } from "../src/shared/providers";
 
 function sse(events: Array<{ event: string; data: unknown }>): Response {
 	const body = events
@@ -133,6 +142,103 @@ function toolUseResponse(
 interface CollectedEvent {
 	name: string;
 	payload: Record<string, unknown>;
+}
+
+type MockHandler = (
+	req: IncomingMessage,
+	res: ServerResponse,
+	body: string,
+) => void | Promise<void>;
+
+interface MockServer {
+	url: string;
+	close(): Promise<void>;
+}
+
+async function readRequestBody(req: IncomingMessage): Promise<string> {
+	const chunks: Buffer[] = [];
+	for await (const chunk of req) {
+		chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+	}
+	return Buffer.concat(chunks).toString("utf8");
+}
+
+/** Starts a real local HTTP server for a provider mock. */
+async function startMockServer(handler: MockHandler): Promise<MockServer> {
+	const sockets = new Set<Socket>();
+	const server = createServer((req, res) => {
+		void readRequestBody(req)
+			.then((body) => handler(req, res, body))
+			.catch(() => res.destroy());
+	});
+	server.on("connection", (socket) => {
+		sockets.add(socket);
+		socket.on("close", () => sockets.delete(socket));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	if (!address || typeof address === "string") {
+		throw new Error("Mock server did not start.");
+	}
+	return {
+		url: `http://127.0.0.1:${address.port}`,
+		close: () =>
+			new Promise<void>((resolve) => {
+				for (const socket of sockets) socket.destroy();
+				server.close(() => resolve());
+			}),
+	};
+}
+
+/** Builds an OpenAI-compatible SSE stream, like the NVIDIA endpoint returns. */
+function openAiSse(chunks: string[]): string {
+	const base = {
+		id: "chatcmpl_mock",
+		object: "chat.completion.chunk",
+		created: 1,
+		model: "mock-model",
+	};
+	const lines = [
+		`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] })}\n\n`,
+		...chunks.map(
+			(content) =>
+				`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`,
+		),
+		`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+		`data: ${JSON.stringify({ ...base, choices: [], usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 } })}\n\n`,
+		"data: [DONE]\n\n",
+	];
+	return lines.join("");
+}
+
+function storeProvider(
+	providerId: string,
+	apiKey: string,
+	extra: Record<string, unknown> = {},
+): void {
+	const manager = new ProviderSettingsManager();
+	manager.saveProviderSettings({
+		...(manager.getProviderSettings(providerId) ?? {}),
+		provider: providerId,
+		apiKey,
+		...extra,
+	});
+}
+
+function captureConsoleError(): {
+	messages: string[];
+	restore: () => void;
+} {
+	const original = console.error;
+	const messages: string[] = [];
+	console.error = (...args: unknown[]) => {
+		messages.push(
+			args
+				.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg)))
+				.join(" "),
+		);
+	};
+	return { messages, restore: () => (console.error = original) };
 }
 
 let tempRoot = "";
@@ -323,6 +429,7 @@ describe("Provider API keys", () => {
 			"anthropic",
 			"openai-native",
 			"gemini",
+			"nvidia",
 		]);
 		for (const provider of models) {
 			expect(provider.models.length).toBeGreaterThan(0);
@@ -331,4 +438,339 @@ describe("Provider API keys", () => {
 			).toBe(true);
 		}
 	});
+});
+
+describe("Engine errors, timeouts, Stop and provider defaults", () => {
+	test("shows the provider's real 429 error and logs it without the key", async () => {
+		const sampleValue = "crown-four-two-nine-value-0003";
+		const requests: Array<{ line: string; key: string }> = [];
+		const server = await startMockServer((req, res) => {
+			requests.push({
+				line: `${req.method} ${req.url}`,
+				key: String(req.headers["x-api-key"] ?? ""),
+			});
+			res.writeHead(429, {
+				"content-type": "application/json",
+				"retry-after": "0",
+			});
+			res.end(
+				JSON.stringify({
+					type: "error",
+					error: {
+						type: "rate_limit_error",
+						message: `Rate limit exceeded for key ${sampleValue}. Try again later.`,
+					},
+				}),
+			);
+		});
+		const logs = captureConsoleError();
+		try {
+			storeProvider("anthropic", sampleValue, {
+				baseUrl: server.url,
+				model: "claude-sonnet-5-5",
+			});
+			const events: CollectedEvent[] = [];
+			const engine = createCrownEngine({
+				onEvent: (name, payload) =>
+					events.push({
+						name,
+						payload: payload as Record<string, unknown>,
+					}),
+			});
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+			});
+			await engine.send(sessionId, "Hello");
+
+			expect(
+				requests.some(
+					(request) =>
+						request.line.endsWith("/messages") && request.key === sampleValue,
+				),
+			).toBe(true);
+			const errors = events
+				.filter((event) => event.name === "error")
+				.map((event) => String(event.payload.message ?? ""));
+			expect(errors.length).toBe(1);
+			expect(errors[0]).toContain("Rate limit exceeded for key");
+			expect(errors[0]).toContain("[redacted]");
+			expect(errors[0]).not.toContain(sampleValue);
+
+			const finished = events.find((event) => event.name === "turnFinished");
+			expect(finished?.payload.stopReason).toBe("error");
+			expect(JSON.stringify(events)).not.toContain(sampleValue);
+
+			const logged = logs.messages.join("\n");
+			expect(logged).toContain("[engine]");
+			expect(logged).toContain("Rate limit exceeded");
+			expect(logged).not.toContain(sampleValue);
+			await engine.dispose();
+		} finally {
+			logs.restore();
+			await server.close();
+		}
+	}, 30_000);
+
+	test("shows the provider's unknown model error in the chat", async () => {
+		const sampleValue = "crown-unknown-model-value-0008";
+		const server = await startMockServer((_req, res) => {
+			res.writeHead(404, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					type: "error",
+					error: {
+						type: "not_found_error",
+						message: "model: claude-nope not found",
+					},
+				}),
+			);
+		});
+		try {
+			storeProvider("anthropic", sampleValue, {
+				baseUrl: server.url,
+				model: "claude-nope",
+			});
+			const events: CollectedEvent[] = [];
+			const engine = createCrownEngine({
+				onEvent: (name, payload) =>
+					events.push({
+						name,
+						payload: payload as Record<string, unknown>,
+					}),
+			});
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+				providerId: "anthropic",
+				modelId: "claude-nope",
+			});
+			await engine.send(sessionId, "Hello");
+			const error = events.find((event) => event.name === "error");
+			expect(String(error?.payload.message ?? "")).toContain(
+				"model: claude-nope not found",
+			);
+			const finished = events.find((event) => event.name === "turnFinished");
+			expect(finished?.payload.stopReason).toBe("error");
+			expect(JSON.stringify(events)).not.toContain(sampleValue);
+			await engine.dispose();
+		} finally {
+			await server.close();
+		}
+	}, 30_000);
+
+	test("times out when the model never answers", async () => {
+		const sampleValue = "crown-never-answers-value-0004";
+		const server = await startMockServer(() => new Promise<void>(() => {}));
+		const logs = captureConsoleError();
+		try {
+			storeProvider("anthropic", sampleValue, {
+				baseUrl: server.url,
+				model: "claude-sonnet-5-5",
+			});
+			const events: CollectedEvent[] = [];
+			const engine = createCrownEngine({
+				onEvent: (name, payload) =>
+					events.push({
+						name,
+						payload: payload as Record<string, unknown>,
+					}),
+				requestTimeoutMs: 500,
+			});
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+			});
+			const started = Date.now();
+			await engine.send(sessionId, "Never answer");
+			const elapsed = Date.now() - started;
+
+			expect(elapsed).toBeGreaterThanOrEqual(400);
+			expect(elapsed).toBeLessThan(10_000);
+			const error = events.find((event) => event.name === "error");
+			expect(String(error?.payload.message ?? "")).toContain(
+				"did not answer in time",
+			);
+			const finished = events.find((event) => event.name === "turnFinished");
+			expect(finished?.payload.stopReason).toBe("timeout");
+			const logged = logs.messages.join("\n");
+			expect(logged).toContain("request timeout");
+			expect(logged).not.toContain(sampleValue);
+			await engine.dispose();
+		} finally {
+			logs.restore();
+			await server.close();
+		}
+	}, 30_000);
+
+	test("Stop aborts a hanging model call and ends the turn", async () => {
+		const sampleValue = "crown-stop-value-0005";
+		let markRequestSeen: () => void = () => undefined;
+		const requestSeen = new Promise<void>((resolve) => {
+			markRequestSeen = resolve;
+		});
+		const server = await startMockServer(() => {
+			markRequestSeen();
+			return new Promise<void>(() => {});
+		});
+		try {
+			storeProvider("anthropic", sampleValue, {
+				baseUrl: server.url,
+				model: "claude-sonnet-5-5",
+			});
+			const events: CollectedEvent[] = [];
+			const engine = createCrownEngine({
+				onEvent: (name, payload) =>
+					events.push({
+						name,
+						payload: payload as Record<string, unknown>,
+					}),
+				requestTimeoutMs: 60_000,
+			});
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+			});
+			const sendPromise = engine.send(sessionId, "Stop me");
+			await Promise.race([
+				requestSeen,
+				new Promise<never>((_, reject) =>
+					setTimeout(() => reject(new Error("no request reached mock")), 5000),
+				),
+			]);
+			await engine.abort(sessionId);
+			await sendPromise;
+
+			expect(events.filter((event) => event.name === "error")).toEqual([]);
+			const finished = events.find((event) => event.name === "turnFinished");
+			expect(finished?.payload.stopReason).toBe("aborted");
+			await engine.dispose();
+		} finally {
+			await server.close();
+		}
+	}, 30_000);
+
+	test("uses NVIDIA when it is the only saved key and lists its catalog models", async () => {
+		const sampleValue = "crown-nvidia-value-0006";
+		const requests: Array<{ url: string; auth: string; body: string }> = [];
+		const server = await startMockServer((req, res, body) => {
+			requests.push({
+				url: req.url ?? "",
+				auth: String(req.headers.authorization ?? ""),
+				body,
+			});
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end(openAiSse(["NVIDIA mock ", "answer."]));
+		});
+		try {
+			const service = createProviderService();
+			const saved = await service.saveKey("nvidia", sampleValue);
+			expect(saved).toEqual({ providerId: "nvidia", hasKey: true });
+			storeProvider("nvidia", sampleValue, { baseUrl: server.url });
+			expect(JSON.stringify(await service.listKeys())).not.toContain(
+				sampleValue,
+			);
+
+			const models = await service.listModels();
+			const nvidia = models.find((item) => item.providerId === "nvidia");
+			const info = await getProvider("nvidia");
+			expect(nvidia?.label).toBe("NVIDIA");
+			expect(nvidia?.defaultModelId).toBe(info?.defaultModelId);
+			expect(
+				nvidia?.models.some((model) => model.id === "qwen/qwen4-35b-a3b"),
+			).toBe(true);
+
+			const events: CollectedEvent[] = [];
+			const engine = createCrownEngine({
+				onEvent: (name, payload) =>
+					events.push({
+						name,
+						payload: payload as Record<string, unknown>,
+					}),
+			});
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+			});
+			await engine.send(sessionId, "Say hi with NVIDIA");
+
+			expect(requests.length).toBeGreaterThan(0);
+			const request = requests[0];
+			expect(request?.url).toContain("/chat/completions");
+			expect(request?.auth).toBe(`Bearer ${sampleValue}`);
+			expect(JSON.parse(request?.body ?? "{}").model).toBe(
+				info?.defaultModelId,
+			);
+			const text = events
+				.filter((event) => event.name === "textDelta")
+				.map((event) => String(event.payload.text ?? ""))
+				.join("");
+			expect(text).toContain("NVIDIA mock answer.");
+			expect(events.some((event) => event.name === "error")).toBe(false);
+			expect(
+				events.find((event) => event.name === "turnFinished"),
+			).toBeTruthy();
+			expect(JSON.stringify(events)).not.toContain(sampleValue);
+			await engine.dispose();
+		} finally {
+			await server.close();
+		}
+	}, 30_000);
+
+	test("defaults Google to a cheap Flash model", async () => {
+		const service = createProviderService();
+		const models = await service.listModels();
+		const gemini = models.find((item) => item.providerId === "gemini");
+		expect(gemini?.defaultModelId).toBe("gemini-3.5-flash-lite");
+		expect(gemini?.defaultModelId).not.toBe("gemini-4-neon");
+		expect(
+			pickDefaultModelId("gemini", "gemini-4-neon", [
+				"gemini-4-neon",
+				"gemini-x-flash",
+			]),
+		).toBe("gemini-x-flash");
+
+		const sampleValue = "crown-gemini-value-0007";
+		await service.saveKey("gemini", sampleValue);
+		const requested: string[] = [];
+		const mockFetch = async (
+			input: string | URL | Request,
+		): Promise<Response> => {
+			const url =
+				typeof input === "string"
+					? input
+					: input instanceof URL
+						? input.toString()
+						: input.url;
+			requested.push(url);
+			return new Response(
+				JSON.stringify({
+					error: {
+						code: 403,
+						message: "API key not valid. Please pass a valid API key.",
+						status: "PERMISSION_DENIED",
+					},
+				}),
+				{ status: 403, headers: { "content-type": "application/json" } },
+			);
+		};
+		const events: CollectedEvent[] = [];
+		const engine = createCrownEngine({
+			onEvent: (name, payload) =>
+				events.push({
+					name,
+					payload: payload as Record<string, unknown>,
+				}),
+			fetchImpl: mockFetch as unknown as typeof fetch,
+		});
+		try {
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+			});
+			await engine.send(sessionId, "Hi");
+			expect(requested[0] ?? "").toContain("gemini-3.5-flash-lite");
+			const error = events.find((event) => event.name === "error");
+			expect(String(error?.payload.message ?? "")).toContain(
+				"API key not valid",
+			);
+			expect(JSON.stringify(events)).not.toContain(sampleValue);
+		} finally {
+			await engine.dispose();
+		}
+	}, 30_000);
 });

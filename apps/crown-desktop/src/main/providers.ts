@@ -5,7 +5,11 @@ import type {
 	ProviderKeyStatus,
 	ProviderModels,
 } from "../shared/api";
-import { CROWN_PROVIDERS, type ProviderId } from "../shared/providers";
+import {
+	CROWN_PROVIDERS,
+	type ProviderId,
+	pickDefaultModelId,
+} from "../shared/providers";
 
 export interface ProviderService {
 	listKeys(): Promise<ProviderKeyStatus[]>;
@@ -72,7 +76,11 @@ export function createProviderService(): ProviderService {
 				result.push({
 					providerId: provider.id,
 					label: provider.label,
-					defaultModelId: info?.defaultModelId ?? options[0]?.id ?? "",
+					defaultModelId: pickDefaultModelId(
+						provider.id,
+						info?.defaultModelId ?? "",
+						options.map((option) => option.id),
+					),
 					models: options,
 				});
 			}

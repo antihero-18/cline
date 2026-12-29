@@ -69,6 +69,7 @@ export function WorkspaceScreen({
 
 	const activeSessionRef = useRef<string | null>(null);
 	const streamingIdRef = useRef<string | null>(null);
+	const stopRequestedRef = useRef(false);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const nearBottomRef = useRef(true);
 	const lastSignalRef = useRef(newTaskSignal);
@@ -107,6 +108,7 @@ export function WorkspaceScreen({
 		let active = true;
 		activeSessionRef.current = null;
 		streamingIdRef.current = null;
+		stopRequestedRef.current = false;
 		setActiveSessionId(null);
 		setMessages([]);
 		setInput("");
@@ -151,6 +153,7 @@ export function WorkspaceScreen({
 		if (running) return;
 		activeSessionRef.current = null;
 		streamingIdRef.current = null;
+		stopRequestedRef.current = false;
 		setActiveSessionId(null);
 		setMessages([]);
 		setInput("");
@@ -308,6 +311,7 @@ export function WorkspaceScreen({
 			}
 			setError(null);
 			setInput("");
+			stopRequestedRef.current = false;
 			const streamId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 			streamingIdRef.current = streamId;
 			nearBottomRef.current = true;
@@ -331,6 +335,10 @@ export function WorkspaceScreen({
 					activeSessionRef.current = sessionId;
 					setActiveSessionId(sessionId);
 					void refreshSessions();
+					if (stopRequestedRef.current) {
+						setRunning(false);
+						return;
+					}
 				}
 				await window.crown.send(sessionId, text);
 			} catch (err) {
@@ -340,6 +348,22 @@ export function WorkspaceScreen({
 		},
 		[running, hasApiKey, selection, project.path, refreshSessions],
 	);
+
+	const stop = useCallback(async () => {
+		stopRequestedRef.current = true;
+		const sessionId = activeSessionRef.current;
+		if (!sessionId) {
+			setRunning(false);
+			return;
+		}
+		try {
+			await window.crown.abort(sessionId);
+		} catch (err) {
+			setError(errorMessage(err));
+		} finally {
+			setRunning(false);
+		}
+	}, []);
 
 	const openSession = useCallback(
 		async (sessionId: string) => {
@@ -532,16 +556,25 @@ export function WorkspaceScreen({
 									))}
 								</select>
 							</div>
-							<Button
-								size="sm"
-								className="px-3.5"
-								disabled={
-									running || loading || !hasApiKey || input.trim().length === 0
-								}
-								onClick={() => void sendMessage(input)}
-							>
-								Send
-							</Button>
+							{running ? (
+								<Button
+									size="sm"
+									variant="secondary"
+									className="px-3.5"
+									onClick={() => void stop()}
+								>
+									Stop
+								</Button>
+							) : (
+								<Button
+									size="sm"
+									className="px-3.5"
+									disabled={loading || !hasApiKey || input.trim().length === 0}
+									onClick={() => void sendMessage(input)}
+								>
+									Send
+								</Button>
+							)}
 						</div>
 					</div>
 				</div>

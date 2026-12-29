@@ -5,6 +5,7 @@ import type {
 } from "../shared/engine-protocol";
 import { type EngineRequestMethod, engineRequestSchemas } from "../shared/ipc";
 import { type CrownEngine, createCrownEngine } from "./core";
+import { redactSecrets } from "./redact";
 
 // Set Crown's folders before the engine modules read them.
 applyCrownDataEnvironment();
@@ -107,11 +108,15 @@ port.on("message", (event: MessageEvent<MainToEngineMessage>) => {
 			post({ kind: "response", id, ok: true, result });
 		})
 		.catch((error: unknown) => {
+			const message = errorText(error);
+			console.error(
+				`[engine] request failed (${method}): ${redactSecrets(message)}`,
+			);
 			post({
 				kind: "response",
 				id,
 				ok: false,
-				error: errorText(error),
+				error: redactSecrets(message),
 			});
 		});
 });

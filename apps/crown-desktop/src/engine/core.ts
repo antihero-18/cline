@@ -5,7 +5,7 @@ import {
 	type CoreSessionEvent,
 	ProviderSettingsManager,
 } from "@cline/core";
-import { getProvider } from "@cline/llms";
+import { getModelsForProvider, getProvider } from "@cline/llms";
 import type {
 	ChatMessage,
 	ModelSelection,
@@ -13,7 +13,12 @@ import type {
 	ProjectSession,
 } from "../shared/api";
 import type { EngineEventName } from "../shared/ipc";
-import { CROWN_PROVIDERS, type ProviderId } from "../shared/providers";
+import {
+	CROWN_PROVIDERS,
+	type ProviderId,
+	pickDefaultModelId,
+} from "../shared/providers";
+import { redactSecrets } from "./redact";
 import { toChatMessages } from "./transcript";
 
 export type EngineEventSink = (name: EngineEventName, payload: unknown) => void;
@@ -36,6 +41,19 @@ export interface CrownEngineOptions {
 	onEvent: EngineEventSink;
 	/** Test hook. Production uses the engine's default fetch. */
 	fetchImpl?: typeof fetch;
+	/** How long a model turn may run before Crown stops it. */
+	requestTimeoutMs?: number;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const TIMEOUT_MESSAGE =
+	"The model did not answer in time, so the request was stopped. Try again.";
+
+interface ActiveSend {
+	aborted: boolean;
+	silenced: boolean;
+	hadError: boolean;
+	interrupt: () => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -58,7 +76,7 @@ class CrownEngineImpl implements CrownEngine {
 	private messageCounter = 0;
 	private toolCounter = 0;
 	private readonly currentMessageIds = new Map<string, string>();
-	private readonly activeSends = new Map<string, { aborted: boolean }>();
+	private readonly activeSends = new Map<string, ActiveSend>();
 
 	constructor(private readonly options: CrownEngineOptions) {}
 
@@ -76,15 +94,15 @@ class CrownEngineImpl implements CrownEngine {
 		return await this.corePromise;
 	}
 
-	private redact(text: string): string {
-		let next = text.replace(/sk-[A-Za-z0-9_-]{8,}/g, "[redacted]");
-		for (const provider of CROWN_PROVIDERS) {
-			const key = this.settings.getProviderSettings(provider.id)?.apiKey;
-			if (key && key.trim().length >= 4) {
-				next = next.split(key.trim()).join("[redacted]");
-			}
-		}
-		return next;
+	/** Writes an engine error to the terminal. Keys are always redacted. */
+	private logError(context: string, error: unknown): void {
+		const text =
+			error instanceof Error
+				? errorMessage(error)
+				: typeof error === "string"
+					? error
+					: errorMessage(error);
+		console.error(`[engine] ${context}: ${redactSecrets(text)}`);
 	}
 
 	private handleCoreEvent(event: CoreSessionEvent): void {
@@ -158,14 +176,25 @@ class CrownEngineImpl implements CrownEngine {
 			return;
 		}
 		if (type === "error") {
+			const activeSend = this.activeSends.get(sessionId);
+			if (activeSend?.silenced) {
+				return;
+			}
+			if (activeSend) {
+				activeSend.hadError = true;
+			}
 			const error = agentEvent.error as { message?: unknown } | undefined;
-			const message =
+			const raw =
 				typeof error?.message === "string" && error.message.trim()
 					? error.message
-					: "Connor hit an error during the turn.";
+					: typeof agentEvent.error === "string" && agentEvent.error.trim()
+						? agentEvent.error
+						: "Connor hit an error during the turn.";
+			const message = redactSecrets(raw);
+			this.logError(`turn error (session ${sessionId})`, message);
 			this.options.onEvent("error", {
 				sessionId,
-				message: this.redact(message),
+				message,
 			});
 		}
 	}
@@ -180,11 +209,20 @@ class CrownEngineImpl implements CrownEngine {
 	}
 
 	private async defaultModelId(providerId: ProviderId): Promise<string> {
-		const info = await getProvider(providerId);
-		if (!info?.defaultModelId) {
+		const [info, models] = await Promise.all([
+			getProvider(providerId),
+			getModelsForProvider(providerId, { filter: "chat" }),
+		]);
+		const modelIds = Object.values(models).map((model) => model.id);
+		const modelId = pickDefaultModelId(
+			providerId,
+			info?.defaultModelId ?? "",
+			modelIds,
+		);
+		if (!modelId) {
 			throw new Error(`No models found for ${providerLabel(providerId)}.`);
 		}
-		return info.defaultModelId;
+		return modelId;
 	}
 
 	async openProject(path: string): Promise<OpenedProject> {
@@ -280,51 +318,116 @@ class CrownEngineImpl implements CrownEngine {
 		const core = await this.getCore();
 		const messageId = `msg-${++this.messageCounter}`;
 		this.currentMessageIds.set(sessionId, messageId);
-		const state = { aborted: false };
-		this.activeSends.set(sessionId, state);
-		try {
-			const session = await core.get(sessionId);
-			const existingTitle = session?.metadata?.title;
-			if (typeof existingTitle !== "string" || !existingTitle.trim()) {
-				const title = text.trim().replace(/\s+/g, " ").slice(0, 60);
-				if (title) {
-					await core.update(sessionId, { title });
+
+		let settleInterrupt: () => void = () => undefined;
+		const interrupted = new Promise<"interrupted">((resolve) => {
+			settleInterrupt = () => resolve("interrupted");
+		});
+		const active: ActiveSend = {
+			aborted: false,
+			silenced: false,
+			hadError: false,
+			interrupt: settleInterrupt,
+		};
+		this.activeSends.set(sessionId, active);
+
+		const timeoutMs =
+			this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timedOut = new Promise<"timeout">((resolve) => {
+			timer = setTimeout(() => {
+				if (active.aborted) return;
+				active.silenced = true;
+				resolve("timeout");
+			}, timeoutMs);
+			timer.unref?.();
+		});
+
+		let failure: unknown = null;
+		const run = (async (): Promise<"done"> => {
+			try {
+				const session = await core.get(sessionId);
+				const existingTitle = session?.metadata?.title;
+				if (typeof existingTitle !== "string" || !existingTitle.trim()) {
+					const title = text.trim().replace(/\s+/g, " ").slice(0, 60);
+					if (title) {
+						await core.update(sessionId, { title });
+					}
 				}
+				await core.send({ sessionId, prompt: text });
+			} catch (error) {
+				failure = error;
 			}
-			await core.send({ sessionId, prompt: text });
-			this.options.onEvent("turnFinished", {
-				sessionId,
-				...(state.aborted ? { stopReason: "aborted" } : {}),
-			});
-		} catch (error) {
-			if (state.aborted) {
+			return "done";
+		})();
+
+		const outcome = await Promise.race([run, interrupted, timedOut]);
+		if (timer) clearTimeout(timer);
+
+		try {
+			if (outcome === "interrupted" || (outcome === "done" && active.aborted)) {
 				this.options.onEvent("turnFinished", {
 					sessionId,
 					stopReason: "aborted",
 				});
-			} else {
+				return;
+			}
+			if (outcome === "timeout") {
+				this.logError(
+					`request timeout (session ${sessionId}, ${timeoutMs} ms)`,
+					TIMEOUT_MESSAGE,
+				);
 				this.options.onEvent("error", {
 					sessionId,
-					message: this.redact(errorMessage(error)),
+					message: TIMEOUT_MESSAGE,
+				});
+				this.options.onEvent("turnFinished", {
+					sessionId,
+					stopReason: "timeout",
+				});
+				void core.abort(sessionId).catch((error: unknown) => {
+					this.logError(`abort after timeout failed (${sessionId})`, error);
+				});
+				return;
+			}
+			if (failure) {
+				const message = redactSecrets(errorMessage(failure));
+				this.logError(`turn failed (session ${sessionId})`, message);
+				this.options.onEvent("error", {
+					sessionId,
+					message,
 				});
 				this.options.onEvent("turnFinished", {
 					sessionId,
 					stopReason: "error",
 				});
+				return;
 			}
+			this.options.onEvent("turnFinished", {
+				sessionId,
+				...(active.hadError ? { stopReason: "error" } : {}),
+			});
 		} finally {
 			this.currentMessageIds.delete(sessionId);
-			this.activeSends.delete(sessionId);
+			if (this.activeSends.get(sessionId) === active) {
+				this.activeSends.delete(sessionId);
+			}
 		}
 	}
 
 	async abort(sessionId: string): Promise<void> {
-		const state = this.activeSends.get(sessionId);
-		if (state) {
-			state.aborted = true;
+		const active = this.activeSends.get(sessionId);
+		if (active) {
+			active.aborted = true;
+			active.silenced = true;
+			active.interrupt();
 		}
 		const core = await this.getCore();
-		await core.abort(sessionId);
+		try {
+			await core.abort(sessionId);
+		} catch (error) {
+			this.logError(`abort failed (session ${sessionId})`, error);
+		}
 	}
 
 	async dispose(): Promise<void> {
