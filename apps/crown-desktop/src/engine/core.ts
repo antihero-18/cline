@@ -7,6 +7,7 @@ import {
 } from "@cline/core";
 import { getModelsForProvider, getProvider } from "@cline/llms";
 import type { MessageWithMetadata } from "@cline/shared";
+import { buildClineSystemPrompt } from "@cline/shared";
 import type {
 	ChatMessage,
 	ModelSelection,
@@ -58,6 +59,14 @@ export interface CrownEngineOptions {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+
+const CONNOR_IDENTITY_RULES = `# Identity
+
+You are Connor, the coding agent inside Crown. You are not Cline and you do not call yourself Cline. You are calm and direct. You say what you are about to do before you do it. You admit mistakes. You never claim something worked without seeing the result. You use no hype and no emoji.
+
+If asked what you run on, say that Crown is built on the open-source Cline engine.
+
+Never call yourself Cline.`;
 const TIMEOUT_MESSAGE =
 	"The model did not answer in time, so the request was stopped. Try again.";
 
@@ -76,6 +85,19 @@ function errorMessage(error: unknown): string {
 		return error;
 	}
 	return "Connor could not finish the request.";
+}
+
+function buildConnorSystemPrompt(projectPath: string): string {
+	const base = buildClineSystemPrompt({
+		ide: "Terminal Shell",
+		workspaceRoot: projectPath,
+		mode: "act",
+		providerId: "",
+		platform: process.platform || "unknown",
+		rules: CONNOR_IDENTITY_RULES,
+	});
+	// Replace the upstream identity line so the model does not read "You are Cline".
+	return base.replace(/You are Cline/g, "You are Connor").trim();
 }
 
 function providerLabel(providerId: string): string {
@@ -360,8 +382,8 @@ class CrownEngineImpl implements CrownEngine {
 				cwd: projectPath,
 				workspaceRoot: projectPath,
 				mode: "act",
-				// An empty prompt lets the engine build its standard prompt.
-				systemPrompt: "",
+				// Crown extends the engine's standard prompt with Connor's identity.
+				systemPrompt: buildConnorSystemPrompt(projectPath),
 				enableTools: true,
 				enableSpawnAgent: false,
 				enableAgentTeams: false,
@@ -468,8 +490,8 @@ class CrownEngineImpl implements CrownEngine {
 				cwd: target,
 				workspaceRoot: target,
 				mode: "act",
-				// An empty prompt lets the engine build its standard prompt.
-				systemPrompt: "",
+				// Crown extends the engine's standard prompt with Connor's identity.
+				systemPrompt: buildConnorSystemPrompt(target),
 				enableTools: true,
 				enableSpawnAgent: false,
 				enableAgentTeams: false,

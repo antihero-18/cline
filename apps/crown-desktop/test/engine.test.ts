@@ -369,6 +369,54 @@ describe("Crown engine", () => {
 		await restarted.dispose();
 	}, 60_000);
 
+	test("sends Connor identity in the system prompt, not Cline", async () => {
+		const apiKey = "test-key-sk-123456";
+		await createProviderService().saveKey("anthropic", apiKey);
+
+		const requestBodies: string[] = [];
+		const mockFetch = async (
+			input: string | URL | Request,
+			init?: RequestInit,
+		): Promise<Response> => {
+			const url =
+				typeof input === "string"
+					? input
+					: input instanceof URL
+						? input.toString()
+						: input.url;
+			const body = typeof init?.body === "string" ? init.body : "";
+			if (url.includes("/messages")) {
+				requestBodies.push(body);
+			}
+			return textResponse(["Connor here."]);
+		};
+
+		const events: CollectedEvent[] = [];
+		const engine = createCrownEngine({
+			onEvent: (name, payload) =>
+				events.push({
+					name,
+					payload: payload as Record<string, unknown>,
+				}),
+			fetchImpl: mockFetch as unknown as typeof fetch,
+		});
+
+		const opened = await engine.openProject(projectDir);
+		expect(opened.sessions).toEqual([]);
+
+		const { sessionId } = await engine.startSession({
+			projectPath: projectDir,
+		});
+		await engine.send(sessionId, "Who are you?");
+
+		expect(requestBodies.length).toBeGreaterThan(0);
+		const combined = requestBodies.join("\n");
+		expect(combined).toContain("Connor");
+		expect(combined).not.toContain("You are Cline");
+
+		await engine.dispose();
+	}, 60_000);
+
 	test("refuses to start without an API key and names the provider", async () => {
 		const engine = createCrownEngine({ onEvent: () => undefined });
 		await expect(
