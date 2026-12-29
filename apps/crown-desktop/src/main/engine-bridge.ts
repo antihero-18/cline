@@ -23,6 +23,8 @@ interface PendingRequest {
 
 export interface EngineBridge {
 	request(method: EngineRequestMethod, args: unknown): Promise<unknown>;
+	/** Reject every waiting approval when the window closes or its renderer is gone. */
+	cancelPendingApprovals(): void;
 	dispose(): void;
 }
 
@@ -151,6 +153,17 @@ export function startEngineBridge(): EngineBridge {
 					return;
 				}
 			});
+		},
+
+		cancelPendingApprovals() {
+			if (disposed) {
+				return;
+			}
+			try {
+				child.postMessage({ kind: "cancelApprovals" });
+			} catch {
+				// The process may already be gone; pending approvals are then rejected anyway.
+			}
 		},
 
 		dispose() {

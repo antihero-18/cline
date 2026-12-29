@@ -3,7 +3,7 @@ import { ENGINE_REQUEST_CHANNELS } from "../shared/channels";
 import { type EngineRequestMethod, engineRequestSchemas } from "../shared/ipc";
 import type { EngineBridge } from "./engine-bridge";
 
-// Requests wired in Phase 2. The remaining engine channels stay defined for later phases.
+// Requests wired so far. The remaining engine channels stay defined for later phases.
 const ACTIVE_METHODS: EngineRequestMethod[] = [
 	"openProject",
 	"listSessions",
@@ -11,6 +11,10 @@ const ACTIVE_METHODS: EngineRequestMethod[] = [
 	"startSession",
 	"send",
 	"abort",
+	"setMode",
+	"approve",
+	"reject",
+	"answerQuestion",
 ];
 
 export function registerEngineIpc(bridge: EngineBridge): void {

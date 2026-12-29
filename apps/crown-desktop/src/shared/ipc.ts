@@ -32,6 +32,7 @@ export const createSessionPayloadSchema = z.strictObject({
 	projectPath: projectPathSchema,
 	providerId: providerIdSchema.optional(),
 	modelId: z.string().min(1).max(256).optional(),
+	mode: z.enum(["plan", "act"]).optional(),
 });
 export const sendPayloadSchema = z
 	.strictObject({
@@ -121,6 +122,7 @@ export const engineEventSchemas = {
 		sessionId: sessionIdSchema,
 		requestId: z.string().min(1).max(128),
 		question: z.string().min(1).max(20_000),
+		options: z.array(z.string().min(1).max(2000)).max(5).optional(),
 	}),
 	error: z.strictObject({
 		sessionId: sessionIdSchema.optional(),

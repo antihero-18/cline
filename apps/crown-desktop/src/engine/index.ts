@@ -1,5 +1,5 @@
 import { applyCrownDataEnvironment } from "../main/paths";
-import type { ModelSelection } from "../shared/api";
+import type { ModelSelection, SessionMode } from "../shared/api";
 import type {
 	EngineToMainMessage,
 	MainToEngineMessage,
@@ -56,6 +56,9 @@ async function dispatch(
 					? { providerId: args.providerId }
 					: {}),
 				...(typeof args.modelId === "string" ? { modelId: args.modelId } : {}),
+				...(args.mode === "plan" || args.mode === "act"
+					? { mode: args.mode as SessionMode }
+					: {}),
 			});
 		case "send":
 			await engine.send(
@@ -72,6 +75,22 @@ async function dispatch(
 		case "abort":
 			await engine.abort(args.sessionId as string);
 			return null;
+		case "setMode":
+			await engine.setMode(args.sessionId as string, args.mode as SessionMode);
+			return null;
+		case "approve":
+			engine.approve(args.sessionId as string, args.requestId as string);
+			return null;
+		case "reject":
+			engine.reject(args.sessionId as string, args.requestId as string);
+			return null;
+		case "answerQuestion":
+			engine.answerQuestion(
+				args.sessionId as string,
+				args.requestId as string,
+				args.answer as string,
+			);
+			return null;
 		default:
 			throw new Error(`Unsupported engine request: ${method}`);
 	}
@@ -80,6 +99,10 @@ async function dispatch(
 port.on("message", (event: MessageEvent<MainToEngineMessage>) => {
 	const message = event.data;
 	if (!message || typeof message !== "object") {
+		return;
+	}
+	if (message.kind === "cancelApprovals") {
+		engine.cancelPendingApprovals();
 		return;
 	}
 	if (message.kind === "shutdown") {

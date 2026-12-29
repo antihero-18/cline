@@ -17,7 +17,10 @@ export type EngineEventMessage = {
 	payload: unknown;
 };
 
-export type MainToEngineMessage = EngineRequestMessage | { kind: "shutdown" };
+export type MainToEngineMessage =
+	| EngineRequestMessage
+	| { kind: "cancelApprovals" }
+	| { kind: "shutdown" };
 
 export type EngineToMainMessage =
 	| EngineResponseMessage

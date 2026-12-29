@@ -73,6 +73,22 @@ export interface ChatToolActivity {
 	isError?: boolean;
 }
 
+export type SessionMode = "plan" | "act";
+
+export interface ChatApproval {
+	requestId: string;
+	toolName: string;
+	input: unknown;
+	decision?: "approved" | "rejected";
+}
+
+export interface ChatQuestion {
+	requestId: string;
+	question: string;
+	options?: string[];
+	answer?: string;
+}
+
 export interface ChatTurnModel {
 	providerId: ProviderId;
 	providerLabel: string;
@@ -86,6 +102,8 @@ export interface ChatMessage {
 	text: string;
 	tools?: ChatToolActivity[];
 	model?: ChatTurnModel;
+	approvals?: ChatApproval[];
+	questions?: ChatQuestion[];
 }
 
 export type EngineEvent =
@@ -117,6 +135,20 @@ export type EngineEvent =
 			toolName: string;
 			result: unknown;
 			isError: boolean;
+	  }
+	| {
+			type: "approvalNeeded";
+			sessionId: string;
+			requestId: string;
+			toolName: string;
+			input: unknown;
+	  }
+	| {
+			type: "questionAsked";
+			sessionId: string;
+			requestId: string;
+			question: string;
+			options?: string[];
 	  }
 	| {
 			type: "error";
@@ -151,8 +183,17 @@ export interface CrownApi {
 	startSession(
 		projectPath: string,
 		model?: ModelSelection,
+		mode?: SessionMode,
 	): Promise<{ sessionId: string }>;
 	send(sessionId: string, text: string, model?: ModelSelection): Promise<void>;
 	abort(sessionId: string): Promise<void>;
+	setMode(sessionId: string, mode: SessionMode): Promise<void>;
+	approve(sessionId: string, requestId: string): Promise<void>;
+	reject(sessionId: string, requestId: string): Promise<void>;
+	answerQuestion(
+		sessionId: string,
+		requestId: string,
+		answer: string,
+	): Promise<void>;
 	onEngineEvent(listener: (event: EngineEvent) => void): () => void;
 }

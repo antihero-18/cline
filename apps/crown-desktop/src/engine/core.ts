@@ -6,13 +6,22 @@ import {
 	ProviderSettingsManager,
 } from "@cline/core";
 import { getModelsForProvider, getProvider } from "@cline/llms";
-import type { MessageWithMetadata } from "@cline/shared";
-import { buildClineSystemPrompt } from "@cline/shared";
+import type {
+	MessageWithMetadata,
+	ToolApprovalRequest,
+	ToolApprovalResult,
+	ToolPolicy,
+} from "@cline/shared";
+import {
+	buildClineSystemPrompt,
+	USER_REJECTED_TOOL_REASON,
+} from "@cline/shared";
 import type {
 	ChatMessage,
 	ModelSelection,
 	OpenedProject,
 	ProjectSession,
+	SessionMode,
 } from "../shared/api";
 import type { EngineEventName } from "../shared/ipc";
 import {
@@ -25,9 +34,23 @@ import { toChatMessages } from "./transcript";
 
 export type EngineEventSink = (name: EngineEventName, payload: unknown) => void;
 
-interface LiveSessionModel {
+interface SessionModel {
 	providerId: ProviderId;
 	modelId: string;
+}
+
+interface LiveSessionModel extends SessionModel {
+	mode: SessionMode;
+}
+
+interface PendingApproval {
+	sessionId: string;
+	resolve: (result: ToolApprovalResult) => void;
+}
+
+interface PendingQuestion {
+	sessionId: string;
+	resolve: (answer: string) => void;
 }
 
 type StoredMessage = MessageWithMetadata;
@@ -40,6 +63,7 @@ export interface CrownEngine {
 		projectPath: string;
 		providerId?: string;
 		modelId?: string;
+		mode?: SessionMode;
 	}): Promise<{ sessionId: string }>;
 	send(
 		sessionId: string,
@@ -47,6 +71,11 @@ export interface CrownEngine {
 		selection?: ModelSelection,
 	): Promise<void>;
 	abort(sessionId: string): Promise<void>;
+	setMode(sessionId: string, mode: SessionMode): Promise<void>;
+	approve(sessionId: string, requestId: string): void;
+	reject(sessionId: string, requestId: string): void;
+	answerQuestion(sessionId: string, requestId: string, answer: string): void;
+	cancelPendingApprovals(): void;
 	dispose(): Promise<void>;
 }
 
@@ -59,6 +88,16 @@ export interface CrownEngineOptions {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const DEFAULT_MODE: SessionMode = "plan";
+
+// The engine auto-approves unless told otherwise. Reads run freely; every other
+// tool, including MCP tools and tools added later, asks first.
+const CONNOR_TOOL_POLICIES: Record<string, ToolPolicy> = {
+	"*": { autoApprove: false },
+	read_files: { autoApprove: true },
+	search_codebase: { autoApprove: true },
+	ask_question: { autoApprove: true },
+};
 
 const CONNOR_IDENTITY_RULES = `# Identity
 
@@ -87,11 +126,14 @@ function errorMessage(error: unknown): string {
 	return "Connor could not finish the request.";
 }
 
-function buildConnorSystemPrompt(projectPath: string): string {
+function buildConnorSystemPrompt(
+	projectPath: string,
+	mode: SessionMode,
+): string {
 	const base = buildClineSystemPrompt({
 		ide: "Terminal Shell",
 		workspaceRoot: projectPath,
-		mode: "act",
+		mode,
 		providerId: "",
 		platform: process.platform || "unknown",
 		rules: CONNOR_IDENTITY_RULES,
@@ -113,6 +155,10 @@ class CrownEngineImpl implements CrownEngine {
 	private readonly activeSends = new Map<string, ActiveSend>();
 	private readonly liveSessions = new Map<string, LiveSessionModel>();
 	private readonly modelNames = new Map<string, Map<string, string>>();
+	private readonly pendingApprovals = new Map<string, PendingApproval>();
+	private readonly pendingQuestions = new Map<string, PendingQuestion>();
+	private approvalCounter = 0;
+	private questionCounter = 0;
 
 	constructor(private readonly options: CrownEngineOptions) {}
 
@@ -121,6 +167,14 @@ class CrownEngineImpl implements CrownEngine {
 			this.corePromise = ClineCore.create({
 				backendMode: "local",
 				clientName: "crown-desktop",
+				toolPolicies: CONNOR_TOOL_POLICIES,
+				capabilities: {
+					requestToolApproval: (request) => this.requestToolApproval(request),
+					toolExecutors: {
+						askQuestion: (question, options, context) =>
+							this.askQuestion(question, options, context.sessionId),
+					},
+				},
 				...(this.options.fetchImpl ? { fetch: this.options.fetchImpl } : {}),
 			}).then((core) => {
 				core.subscribe((event) => this.handleCoreEvent(event));
@@ -360,6 +414,7 @@ class CrownEngineImpl implements CrownEngine {
 		projectPath: string;
 		providerId?: string;
 		modelId?: string;
+		mode?: SessionMode;
 	}): Promise<{ sessionId: string }> {
 		const providerId = this.knownProviderId(
 			input.providerId ?? this.defaultSelection().providerId,
@@ -371,6 +426,7 @@ class CrownEngineImpl implements CrownEngine {
 			);
 		}
 		const modelId = input.modelId ?? (await this.defaultModelId(providerId));
+		const mode = input.mode ?? DEFAULT_MODE;
 		const core = await this.getCore();
 		const projectPath = resolve(input.projectPath);
 		const result = await core.start({
@@ -381,24 +437,195 @@ class CrownEngineImpl implements CrownEngine {
 				modelId,
 				cwd: projectPath,
 				workspaceRoot: projectPath,
-				mode: "act",
+				mode,
 				// Crown extends the engine's standard prompt with Connor's identity.
-				systemPrompt: buildConnorSystemPrompt(projectPath),
+				systemPrompt: buildConnorSystemPrompt(projectPath, mode),
 				enableTools: true,
 				enableSpawnAgent: false,
 				enableAgentTeams: false,
-				disableMcpSettingsTools: true,
 			},
 		});
-		this.liveSessions.set(result.sessionId, { providerId, modelId });
+		this.liveSessions.set(result.sessionId, { providerId, modelId, mode });
 		return { sessionId: result.sessionId };
+	}
+
+	private requestToolApproval(
+		request: ToolApprovalRequest,
+	): Promise<ToolApprovalResult> {
+		const requestId = `approval-${++this.approvalCounter}`;
+		return new Promise<ToolApprovalResult>((resolve) => {
+			this.pendingApprovals.set(requestId, {
+				sessionId: request.sessionId,
+				resolve,
+			});
+			this.options.onEvent("approvalNeeded", {
+				sessionId: request.sessionId,
+				requestId,
+				toolName: request.toolName,
+				input: request.input ?? null,
+			});
+		});
+	}
+
+	approve(sessionId: string, requestId: string): void {
+		this.resolveApproval(sessionId, requestId, { approved: true });
+	}
+
+	reject(sessionId: string, requestId: string): void {
+		this.resolveApproval(sessionId, requestId, {
+			approved: false,
+			reason: USER_REJECTED_TOOL_REASON,
+		});
+	}
+
+	private resolveApproval(
+		sessionId: string,
+		requestId: string,
+		result: ToolApprovalResult,
+	): void {
+		const pending = this.pendingApprovals.get(requestId);
+		if (!pending || pending.sessionId !== sessionId) {
+			return;
+		}
+		this.pendingApprovals.delete(requestId);
+		pending.resolve(result);
+	}
+
+	/** Rejects waiting approvals, so an unanswered tool never runs. */
+	private rejectApprovalsForSession(sessionId: string): void {
+		for (const [requestId, pending] of [...this.pendingApprovals]) {
+			if (pending.sessionId !== sessionId) {
+				continue;
+			}
+			this.pendingApprovals.delete(requestId);
+			pending.resolve({ approved: false, reason: USER_REJECTED_TOOL_REASON });
+		}
+		for (const [requestId, pending] of [...this.pendingQuestions]) {
+			if (pending.sessionId !== sessionId) {
+				continue;
+			}
+			this.pendingQuestions.delete(requestId);
+			pending.resolve("");
+		}
+	}
+
+	cancelPendingApprovals(): void {
+		for (const [requestId, pending] of [...this.pendingApprovals]) {
+			this.pendingApprovals.delete(requestId);
+			pending.resolve({ approved: false, reason: USER_REJECTED_TOOL_REASON });
+		}
+		for (const [requestId, pending] of [...this.pendingQuestions]) {
+			this.pendingQuestions.delete(requestId);
+			pending.resolve("");
+		}
+	}
+
+	private askQuestion(
+		question: string,
+		options: string[],
+		sessionId?: string,
+	): Promise<string> {
+		const requestId = `question-${++this.questionCounter}`;
+		const ownerSessionId = sessionId ?? "";
+		return new Promise<string>((resolve) => {
+			this.pendingQuestions.set(requestId, {
+				sessionId: ownerSessionId,
+				resolve,
+			});
+			this.options.onEvent("questionAsked", {
+				sessionId: ownerSessionId,
+				requestId,
+				question,
+				options,
+			});
+		});
+	}
+
+	answerQuestion(sessionId: string, requestId: string, answer: string): void {
+		const pending = this.pendingQuestions.get(requestId);
+		if (!pending || pending.sessionId !== sessionId) {
+			return;
+		}
+		this.pendingQuestions.delete(requestId);
+		pending.resolve(answer);
+	}
+
+	/** The user switches modes. Connor has no tool that calls this. */
+	async setMode(sessionId: string, mode: SessionMode): Promise<void> {
+		if (mode !== "plan" && mode !== "act") {
+			throw new Error("Unknown mode.");
+		}
+		if (this.activeSends.has(sessionId)) {
+			throw new Error(
+				"Connor is still working. Wait for the turn to finish before switching modes.",
+			);
+		}
+		const current = this.liveSessions.get(sessionId);
+		if (current?.mode === mode) {
+			return;
+		}
+		// A session that is not live yet starts in Plan mode, so there is
+		// nothing to rebuild for that switch.
+		if (!current && mode === DEFAULT_MODE) {
+			return;
+		}
+		const target = await this.targetModel(sessionId);
+		const stored = this.settings.getProviderSettings(target.providerId);
+		if (!stored?.apiKey?.trim()) {
+			throw new Error(
+				`Add an ${providerLabel(target.providerId)} API key in Settings to start.`,
+			);
+		}
+		const core = await this.getCore();
+		const initialMessages = current
+			? await core
+					.readLiveMessages(sessionId)
+					.catch(() => [] as StoredMessage[])
+			: await core.readMessages(sessionId).catch(() => [] as StoredMessage[]);
+		const record = await core.get(sessionId);
+		const projectPath = (record?.workspaceRoot || record?.cwd || "").trim();
+		if (!projectPath) {
+			throw new Error(
+				"Crown could not find the project folder for this session.",
+			);
+		}
+		const targetPath = resolve(projectPath);
+		if (current) {
+			try {
+				await core.stop(sessionId);
+			} catch (error) {
+				this.logError(`stop before mode switch failed (${sessionId})`, error);
+			}
+		}
+		await core.start({
+			source: "desktop",
+			interactive: true,
+			config: {
+				sessionId,
+				providerId: target.providerId,
+				modelId: target.modelId,
+				cwd: targetPath,
+				workspaceRoot: targetPath,
+				mode,
+				systemPrompt: buildConnorSystemPrompt(targetPath, mode),
+				enableTools: true,
+				enableSpawnAgent: false,
+				enableAgentTeams: false,
+			},
+			...(initialMessages.length > 0 ? { initialMessages } : {}),
+		});
+		this.liveSessions.set(sessionId, {
+			providerId: target.providerId,
+			modelId: target.modelId,
+			mode,
+		});
 	}
 
 	/** The provider and model the next message in this session must use. */
 	private async targetModel(
 		sessionId: string,
 		selection?: ModelSelection,
-	): Promise<LiveSessionModel> {
+	): Promise<SessionModel> {
 		if (selection) {
 			return {
 				providerId: this.knownProviderId(selection.providerId),
@@ -473,6 +700,7 @@ class CrownEngineImpl implements CrownEngine {
 			);
 		}
 		const target = resolve(projectPath);
+		const mode = current?.mode ?? DEFAULT_MODE;
 		if (current) {
 			try {
 				await core.stop(sessionId);
@@ -489,17 +717,16 @@ class CrownEngineImpl implements CrownEngine {
 				modelId,
 				cwd: target,
 				workspaceRoot: target,
-				mode: "act",
+				mode,
 				// Crown extends the engine's standard prompt with Connor's identity.
-				systemPrompt: buildConnorSystemPrompt(target),
+				systemPrompt: buildConnorSystemPrompt(target, mode),
 				enableTools: true,
 				enableSpawnAgent: false,
 				enableAgentTeams: false,
-				disableMcpSettingsTools: true,
 			},
 			...(initialMessages.length > 0 ? { initialMessages } : {}),
 		});
-		this.liveSessions.set(sessionId, { providerId, modelId });
+		this.liveSessions.set(sessionId, { providerId, modelId, mode });
 	}
 
 	async send(
@@ -578,6 +805,7 @@ class CrownEngineImpl implements CrownEngine {
 				return;
 			}
 			if (outcome === "timeout") {
+				this.rejectApprovalsForSession(sessionId);
 				this.logError(
 					`request timeout (session ${sessionId}, ${timeoutMs} ms)`,
 					TIMEOUT_MESSAGE,
@@ -621,6 +849,7 @@ class CrownEngineImpl implements CrownEngine {
 	}
 
 	async abort(sessionId: string): Promise<void> {
+		this.rejectApprovalsForSession(sessionId);
 		const active = this.activeSends.get(sessionId);
 		if (active) {
 			active.aborted = true;
@@ -636,6 +865,8 @@ class CrownEngineImpl implements CrownEngine {
 	}
 
 	async dispose(): Promise<void> {
+		// Any approval still waiting is a reject, never an approve.
+		this.cancelPendingApprovals();
 		if (!this.corePromise) {
 			return;
 		}

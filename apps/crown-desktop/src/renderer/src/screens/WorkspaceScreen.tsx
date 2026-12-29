@@ -1,5 +1,7 @@
 import type {
+	ChatApproval,
 	ChatMessage,
+	ChatQuestion,
 	ChatToolActivity,
 	ChatTurnModel,
 	ModelSelection,
@@ -7,6 +9,7 @@ import type {
 	ProviderKeyStatus,
 	ProviderModels,
 	RecentProject,
+	SessionMode,
 } from "@shared/api";
 import { engineEventSchemas } from "@shared/ipc";
 import { GitBranch, Menu } from "lucide-react";
@@ -47,6 +50,40 @@ function updateStreamTool(
 	);
 }
 
+function updateApprovalDecision(
+	prev: ChatMessage[],
+	requestId: string,
+	decision: "approved" | "rejected",
+): ChatMessage[] {
+	return prev.map((message) =>
+		message.approvals?.some((entry) => entry.requestId === requestId)
+			? {
+					...message,
+					approvals: message.approvals.map((entry) =>
+						entry.requestId === requestId ? { ...entry, decision } : entry,
+					),
+				}
+			: message,
+	);
+}
+
+function updateQuestionAnswer(
+	prev: ChatMessage[],
+	requestId: string,
+	answer: string,
+): ChatMessage[] {
+	return prev.map((message) =>
+		message.questions?.some((entry) => entry.requestId === requestId)
+			? {
+					...message,
+					questions: message.questions.map((entry) =>
+						entry.requestId === requestId ? { ...entry, answer } : entry,
+					),
+				}
+			: message,
+	);
+}
+
 export function WorkspaceScreen({
 	project,
 	newTaskSignal,
@@ -61,6 +98,7 @@ export function WorkspaceScreen({
 	const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
 	const [messages, setMessages] = useState<ChatMessage[]>([]);
 	const [selection, setSelection] = useState<ModelSelection | null>(null);
+	const [mode, setMode] = useState<SessionMode>("plan");
 	const [input, setInput] = useState("");
 	const [running, setRunning] = useState(false);
 	const [loading, setLoading] = useState(true);
@@ -115,6 +153,7 @@ export function WorkspaceScreen({
 		setInput("");
 		setError(null);
 		setRunning(false);
+		setMode("plan");
 		setLoading(true);
 		Promise.all([
 			window.crown.listModels(),
@@ -159,6 +198,7 @@ export function WorkspaceScreen({
 		setMessages([]);
 		setInput("");
 		setError(null);
+		setMode("plan");
 		setSidebarOpen(false);
 	}, [running]);
 
@@ -290,6 +330,86 @@ export function WorkspaceScreen({
 				return;
 			}
 
+			if (type === "approvalNeeded") {
+				if (sessionId !== activeSessionRef.current) return;
+				if (!streamingIdRef.current) {
+					streamingIdRef.current = `stream-${Date.now()}`;
+				}
+				const id = streamingIdRef.current;
+				const requestId = String(data.requestId ?? "");
+				if (!requestId) return;
+				const approval: ChatApproval = {
+					requestId,
+					toolName: String(data.toolName ?? "tool"),
+					input: data.input ?? null,
+				};
+				setMessages((prev) => {
+					if (!prev.some((message) => message.id === id)) {
+						return [
+							...prev,
+							{
+								id,
+								role: "assistant",
+								text: "",
+								tools: [],
+								approvals: [approval],
+							},
+						];
+					}
+					return prev.map((message) => {
+						if (message.id !== id) return message;
+						const approvals = message.approvals ?? [];
+						if (approvals.some((entry) => entry.requestId === requestId)) {
+							return message;
+						}
+						return { ...message, approvals: [...approvals, approval] };
+					});
+				});
+				return;
+			}
+
+			if (type === "questionAsked") {
+				if (sessionId !== activeSessionRef.current) return;
+				if (!streamingIdRef.current) {
+					streamingIdRef.current = `stream-${Date.now()}`;
+				}
+				const id = streamingIdRef.current;
+				const requestId = String(data.requestId ?? "");
+				const questionText = String(data.question ?? "");
+				if (!requestId || !questionText) return;
+				const options = Array.isArray(data.options)
+					? data.options.map(String)
+					: undefined;
+				const question: ChatQuestion = {
+					requestId,
+					question: questionText,
+					...(options ? { options } : {}),
+				};
+				setMessages((prev) => {
+					if (!prev.some((message) => message.id === id)) {
+						return [
+							...prev,
+							{
+								id,
+								role: "assistant",
+								text: "",
+								tools: [],
+								questions: [question],
+							},
+						];
+					}
+					return prev.map((message) => {
+						if (message.id !== id) return message;
+						const questions = message.questions ?? [];
+						if (questions.some((entry) => entry.requestId === requestId)) {
+							return message;
+						}
+						return { ...message, questions: [...questions, question] };
+					});
+				});
+				return;
+			}
+
 			if (type === "error") {
 				if (sessionId && sessionId !== activeSessionRef.current) return;
 				setError(String(data.message ?? "Connor hit an error."));
@@ -350,6 +470,7 @@ export function WorkspaceScreen({
 					const started = await window.crown.startSession(
 						project.path,
 						selection,
+						mode,
 					);
 					sessionId = started.sessionId;
 					activeSessionRef.current = sessionId;
@@ -368,7 +489,59 @@ export function WorkspaceScreen({
 				setRunning(false);
 			}
 		},
-		[running, hasApiKey, selection, project.path, refreshSessions],
+		[running, hasApiKey, selection, mode, project.path, refreshSessions],
+	);
+
+	const decideApproval = useCallback(
+		async (requestId: string, decision: "approved" | "rejected") => {
+			const sessionId = activeSessionRef.current;
+			if (!sessionId) return;
+			try {
+				if (decision === "approved") {
+					await window.crown.approve(sessionId, requestId);
+				} else {
+					await window.crown.reject(sessionId, requestId);
+				}
+				setMessages((prev) =>
+					updateApprovalDecision(prev, requestId, decision),
+				);
+			} catch (err) {
+				setError(errorMessage(err));
+			}
+		},
+		[],
+	);
+
+	const answerQuestion = useCallback(
+		async (requestId: string, answer: string) => {
+			const sessionId = activeSessionRef.current;
+			if (!sessionId) return;
+			try {
+				await window.crown.answerQuestion(sessionId, requestId, answer);
+				setMessages((prev) => updateQuestionAnswer(prev, requestId, answer));
+			} catch (err) {
+				setError(errorMessage(err));
+			}
+		},
+		[],
+	);
+
+	const changeMode = useCallback(
+		async (next: SessionMode) => {
+			if (running || next === mode) return;
+			const sessionId = activeSessionRef.current;
+			if (!sessionId) {
+				setMode(next);
+				return;
+			}
+			try {
+				await window.crown.setMode(sessionId, next);
+				setMode(next);
+			} catch (err) {
+				setError(errorMessage(err));
+			}
+		},
+		[running, mode],
 	);
 
 	const stop = useCallback(async () => {
@@ -398,6 +571,11 @@ export function WorkspaceScreen({
 			setError(null);
 			setLoadingSession(true);
 			try {
+				// A session the engine still holds may be in Act mode. Reset it to
+				// Plan so the toggle matches the engine. Stored-only sessions are
+				// already in Plan mode and this call returns at once.
+				await window.crown.setMode(sessionId, "plan").catch(() => undefined);
+				setMode("plan");
 				const loaded = await window.crown.readMessages(sessionId);
 				if (activeSessionRef.current === sessionId) {
 					setMessages(loaded);
@@ -492,8 +670,12 @@ export function WorkspaceScreen({
 						loadingSession={loadingSession}
 						error={error}
 						noApiKey={!loading && !hasApiKey}
+						projectPath={project.path}
 						onOpenSettings={onOpenSettings}
 						onPrompt={(prompt) => void sendMessage(prompt)}
+						onApprove={(requestId) => decideApproval(requestId, "approved")}
+						onReject={(requestId) => decideApproval(requestId, "rejected")}
+						onAnswerQuestion={answerQuestion}
 					/>
 				</div>
 
@@ -520,21 +702,36 @@ export function WorkspaceScreen({
 						/>
 						<div className="flex items-center justify-between gap-2 px-3 pb-3">
 							<div className="flex items-center gap-2">
-								<fieldset className="flex rounded-lg border border-border p-0.5">
+								<fieldset
+									disabled={running}
+									className="flex rounded-lg border border-border p-0.5"
+								>
 									<legend className="sr-only">Mode</legend>
 									<button
 										type="button"
-										disabled
-										className="rounded-md bg-foreground/10 px-2.5 py-1 text-[12px] font-medium text-foreground disabled:opacity-70"
+										aria-pressed={mode === "plan"}
+										disabled={running}
+										onClick={() => void changeMode("plan")}
+										className={
+											mode === "plan"
+												? "rounded-md bg-foreground/10 px-2.5 py-1 text-[12px] font-medium text-foreground disabled:opacity-70"
+												: "rounded-md px-2.5 py-1 text-[12px] text-muted-foreground disabled:opacity-70"
+										}
 									>
 										Plan
 									</button>
 									<button
 										type="button"
-										disabled
-										className="rounded-md px-2.5 py-1 text-[12px] text-muted-foreground disabled:opacity-70"
+										aria-pressed={mode === "act"}
+										disabled={running}
+										onClick={() => void changeMode("act")}
+										className={
+											mode === "act"
+												? "rounded-md bg-foreground/10 px-2.5 py-1 text-[12px] font-medium text-foreground disabled:opacity-70"
+												: "rounded-md px-2.5 py-1 text-[12px] text-muted-foreground disabled:opacity-70"
+										}
 									>
-										Act
+										{mode === "plan" ? "Switch to Act" : "Act"}
 									</button>
 								</fieldset>
 								<select

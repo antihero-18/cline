@@ -96,6 +96,18 @@ describe("IPC validation", () => {
 				providerId: "made-up",
 			}).success,
 		).toBe(false);
+		expect(
+			engineRequestSchemas.startSession.safeParse({
+				projectPath: "/tmp/demo",
+				mode: "act",
+			}).success,
+		).toBe(true);
+		expect(
+			engineRequestSchemas.startSession.safeParse({
+				projectPath: "/tmp/demo",
+				mode: "yolo",
+			}).success,
+		).toBe(false);
 	});
 
 	test("refuses malformed engine events", () => {

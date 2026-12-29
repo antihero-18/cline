@@ -1,5 +1,7 @@
 import type { ChatMessage } from "@shared/api";
 import ReactMarkdown from "react-markdown";
+import { ApprovalCard } from "@/components/ApprovalCard";
+import { QuestionCard } from "@/components/QuestionCard";
 import { ToolActivity } from "@/components/ToolActivity";
 import { Button } from "@/components/ui/button";
 
@@ -16,8 +18,12 @@ interface ChatTranscriptProps {
 	loadingSession: boolean;
 	error: string | null;
 	noApiKey: boolean;
+	projectPath: string;
 	onOpenSettings: () => void;
 	onPrompt: (prompt: string) => void;
+	onApprove: (requestId: string) => Promise<void> | void;
+	onReject: (requestId: string) => Promise<void> | void;
+	onAnswerQuestion: (requestId: string, answer: string) => Promise<void> | void;
 }
 
 export function ChatTranscript({
@@ -27,8 +33,12 @@ export function ChatTranscript({
 	loadingSession,
 	error,
 	noApiKey,
+	projectPath,
 	onOpenSettings,
 	onPrompt,
+	onApprove,
+	onReject,
+	onAnswerQuestion,
 }: ChatTranscriptProps) {
 	if (loading) {
 		return (
@@ -56,6 +66,8 @@ export function ChatTranscript({
 			return (
 				message.text.trim().length > 0 ||
 				(message.tools?.length ?? 0) > 0 ||
+				(message.approvals?.length ?? 0) > 0 ||
+				(message.questions?.length ?? 0) > 0 ||
 				Boolean(message.model)
 			);
 		}
@@ -117,6 +129,30 @@ export function ChatTranscript({
 							<p className="text-[11px] text-muted-foreground">
 								{message.model.providerLabel} · {message.model.modelName}
 							</p>
+						) : null}
+						{message.questions && message.questions.length > 0 ? (
+							<div className="flex flex-col gap-1.5">
+								{message.questions.map((question) => (
+									<QuestionCard
+										key={question.requestId}
+										question={question}
+										onAnswer={onAnswerQuestion}
+									/>
+								))}
+							</div>
+						) : null}
+						{message.approvals && message.approvals.length > 0 ? (
+							<div className="flex flex-col gap-1.5">
+								{message.approvals.map((approval) => (
+									<ApprovalCard
+										key={approval.requestId}
+										approval={approval}
+										folder={projectPath}
+										onApprove={onApprove}
+										onReject={onReject}
+									/>
+								))}
+							</div>
 						) : null}
 						{message.tools && message.tools.length > 0 ? (
 							<div className="flex flex-col gap-1.5">

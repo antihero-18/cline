@@ -10,6 +10,7 @@ import type {
 	ProjectSession,
 	ProviderKeyStatus,
 	ProviderModels,
+	SessionMode,
 	ThemePreference,
 	ThemeState,
 } from "../shared/api";
@@ -87,12 +88,17 @@ const api: CrownApi = {
 			sessionId,
 		}) as Promise<ChatMessage[]>,
 
-	startSession: (projectPath: string, model?: ModelSelection) =>
+	startSession: (
+		projectPath: string,
+		model?: ModelSelection,
+		mode?: SessionMode,
+	) =>
 		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.startSession, {
 			projectPath,
 			...(model
 				? { providerId: model.providerId, modelId: model.modelId }
 				: {}),
+			...(mode ? { mode } : {}),
 		}) as Promise<{ sessionId: string }>,
 
 	send: (sessionId: string, text: string, model?: ModelSelection) =>
@@ -107,6 +113,31 @@ const api: CrownApi = {
 	abort: (sessionId: string) =>
 		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.abort, {
 			sessionId,
+		}) as Promise<void>,
+
+	setMode: (sessionId: string, mode: SessionMode) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.setMode, {
+			sessionId,
+			mode,
+		}) as Promise<void>,
+
+	approve: (sessionId: string, requestId: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.approve, {
+			sessionId,
+			requestId,
+		}) as Promise<void>,
+
+	reject: (sessionId: string, requestId: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.reject, {
+			sessionId,
+			requestId,
+		}) as Promise<void>,
+
+	answerQuestion: (sessionId: string, requestId: string, answer: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.answerQuestion, {
+			sessionId,
+			requestId,
+			answer,
 		}) as Promise<void>,
 
 	onEngineEvent: (listener) => {

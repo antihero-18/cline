@@ -29,11 +29,22 @@ app.whenReady().then(async () => {
 				? "dark"
 				: "light"
 			: settings.theme;
-	createMainWindow(theme);
+	const window = createMainWindow(theme);
+	// Closing the window or losing the renderer rejects any waiting approval.
+	window.on("closed", () => engine.cancelPendingApprovals());
+	window.webContents.on("render-process-gone", () =>
+		engine.cancelPendingApprovals(),
+	);
+	window.webContents.on("destroyed", () => engine.cancelPendingApprovals());
 
 	app.on("activate", () => {
 		if (BrowserWindow.getAllWindows().length === 0) {
-			createMainWindow(theme);
+			const next = createMainWindow(theme);
+			next.on("closed", () => engine.cancelPendingApprovals());
+			next.webContents.on("render-process-gone", () =>
+				engine.cancelPendingApprovals(),
+			);
+			next.webContents.on("destroyed", () => engine.cancelPendingApprovals());
 		}
 	});
 });
