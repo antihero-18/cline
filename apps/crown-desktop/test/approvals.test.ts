@@ -4,7 +4,6 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
-	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -12,6 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type CrownEngine, createCrownEngine } from "../src/engine/core";
 import { createProviderService } from "../src/main/providers";
+import { removeTempDir } from "./cleanup";
 
 function sse(events: Array<{ event: string; data: unknown }>): Response {
 	const body = events
@@ -157,15 +157,19 @@ function modelFetch(mock: MockModel): typeof fetch {
 	}) as unknown as typeof fetch;
 }
 
+const activeEngines: CrownEngine[] = [];
+
 function createSessionEngine(
 	events: CollectedEvent[],
 	mock: MockModel,
 ): CrownEngine {
-	return createCrownEngine({
+	const engine = createCrownEngine({
 		onEvent: (name, payload) =>
 			events.push({ name, payload: payload as Record<string, unknown> }),
 		fetchImpl: modelFetch(mock),
 	});
+	activeEngines.push(engine);
+	return engine;
 }
 
 async function waitFor(
@@ -240,10 +244,12 @@ beforeEach(() => {
 	process.env.CLINE_MCP_SETTINGS_PATH = mcpSettingsPath;
 });
 
-afterEach(() => {
-	if (tempRoot) {
-		rmSync(tempRoot, { recursive: true, force: true });
+afterEach(async () => {
+	for (const engine of activeEngines.splice(0)) {
+		await engine.dispose();
 	}
+	removeTempDir(tempRoot);
+	tempRoot = "";
 });
 
 describe("Approval rules", () => {

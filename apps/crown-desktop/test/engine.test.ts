@@ -3,7 +3,6 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
-	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -17,9 +16,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProviderSettingsManager } from "@cline/core";
 import { getProvider } from "@cline/llms";
-import { createCrownEngine } from "../src/engine/core";
+import {
+	type CrownEngine,
+	type CrownEngineOptions,
+	createCrownEngine,
+} from "../src/engine/core";
 import { createProviderService } from "../src/main/providers";
 import { pickDefaultModelId } from "../src/shared/providers";
+import { removeTempDir } from "./cleanup";
 
 function sse(events: Array<{ event: string; data: unknown }>): Response {
 	const body = events
@@ -244,6 +248,13 @@ function captureConsoleError(): {
 let tempRoot = "";
 let projectDir = "";
 let readmePath = "";
+const activeEngines: CrownEngine[] = [];
+
+function createTestEngine(options: CrownEngineOptions): CrownEngine {
+	const engine = createCrownEngine(options);
+	activeEngines.push(engine);
+	return engine;
+}
 
 function setupFolders(): void {
 	tempRoot = mkdtempSync(join(tmpdir(), "crown-engine-test-"));
@@ -259,10 +270,12 @@ beforeEach(() => {
 	setupFolders();
 });
 
-afterEach(() => {
-	if (tempRoot) {
-		rmSync(tempRoot, { recursive: true, force: true });
+afterEach(async () => {
+	for (const engine of activeEngines.splice(0)) {
+		await engine.dispose();
 	}
+	removeTempDir(tempRoot);
+	tempRoot = "";
 });
 
 describe("Crown engine", () => {
@@ -300,7 +313,7 @@ describe("Crown engine", () => {
 		};
 
 		const events: CollectedEvent[] = [];
-		const engine = createCrownEngine({
+		const engine = createTestEngine({
 			onEvent: (name, payload) =>
 				events.push({
 					name,
@@ -351,7 +364,7 @@ describe("Crown engine", () => {
 		await engine.dispose();
 
 		// A fresh engine reads the same folder and history from disk.
-		const restarted = createCrownEngine({
+		const restarted = createTestEngine({
 			onEvent: () => undefined,
 			fetchImpl: mockFetch as unknown as typeof fetch,
 		});
@@ -392,7 +405,7 @@ describe("Crown engine", () => {
 		};
 
 		const events: CollectedEvent[] = [];
-		const engine = createCrownEngine({
+		const engine = createTestEngine({
 			onEvent: (name, payload) =>
 				events.push({
 					name,
@@ -418,7 +431,7 @@ describe("Crown engine", () => {
 	}, 60_000);
 
 	test("refuses to start without an API key and names the provider", async () => {
-		const engine = createCrownEngine({ onEvent: () => undefined });
+		const engine = createTestEngine({ onEvent: () => undefined });
 		await expect(
 			engine.startSession({
 				projectPath: projectDir,
@@ -432,7 +445,7 @@ describe("Crown engine", () => {
 	});
 
 	test("reports a missing folder clearly", async () => {
-		const engine = createCrownEngine({ onEvent: () => undefined });
+		const engine = createTestEngine({ onEvent: () => undefined });
 		await expect(engine.openProject(join(projectDir, "gone"))).rejects.toThrow(
 			"That folder no longer exists",
 		);
@@ -518,7 +531,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 				model: "claude-sonnet-5-5",
 			});
 			const events: CollectedEvent[] = [];
-			const engine = createCrownEngine({
+			const engine = createTestEngine({
 				onEvent: (name, payload) =>
 					events.push({
 						name,
@@ -579,7 +592,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 				model: "claude-nope",
 			});
 			const events: CollectedEvent[] = [];
-			const engine = createCrownEngine({
+			const engine = createTestEngine({
 				onEvent: (name, payload) =>
 					events.push({
 						name,
@@ -615,7 +628,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 				model: "claude-sonnet-5-5",
 			});
 			const events: CollectedEvent[] = [];
-			const engine = createCrownEngine({
+			const engine = createTestEngine({
 				onEvent: (name, payload) =>
 					events.push({
 						name,
@@ -664,7 +677,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 				model: "claude-sonnet-5-5",
 			});
 			const events: CollectedEvent[] = [];
-			const engine = createCrownEngine({
+			const engine = createTestEngine({
 				onEvent: (name, payload) =>
 					events.push({
 						name,
@@ -725,7 +738,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 			).toBe(true);
 
 			const events: CollectedEvent[] = [];
-			const engine = createCrownEngine({
+			const engine = createTestEngine({
 				onEvent: (name, payload) =>
 					events.push({
 						name,
@@ -798,7 +811,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 			);
 		};
 		const events: CollectedEvent[] = [];
-		const engine = createCrownEngine({
+		const engine = createTestEngine({
 			onEvent: (name, payload) =>
 				events.push({
 					name,
@@ -852,7 +865,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 		try {
 			storeProvider("anthropic", sampleValue, { baseUrl: server.url });
 			const events: CollectedEvent[] = [];
-			const engine = createCrownEngine({
+			const engine = createTestEngine({
 				onEvent: (name, payload) =>
 					events.push({
 						name,
@@ -948,7 +961,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 			storeProvider("nvidia", nvidiaValue, { baseUrl: nvidiaServer.url });
 
 			const firstEvents: CollectedEvent[] = [];
-			const first = createCrownEngine({
+			const first = createTestEngine({
 				onEvent: (name, payload) =>
 					firstEvents.push({
 						name,
@@ -966,7 +979,7 @@ describe("Engine errors, timeouts, Stop and provider defaults", () => {
 
 			// A new engine sees only the saved session, like after an app restart.
 			const restartedEvents: CollectedEvent[] = [];
-			const restarted = createCrownEngine({
+			const restarted = createTestEngine({
 				onEvent: (name, payload) =>
 					restartedEvents.push({
 						name,

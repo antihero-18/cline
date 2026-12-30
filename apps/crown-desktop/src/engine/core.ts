@@ -3,7 +3,9 @@ import { resolve } from "node:path";
 import {
 	ClineCore,
 	type CoreSessionEvent,
+	CoreSessionService,
 	ProviderSettingsManager,
+	SqliteSessionStore,
 } from "@cline/core";
 import { getModelsForProvider, getProvider } from "@cline/llms";
 import type {
@@ -198,8 +200,30 @@ function planModeCommandAllowed(command: string): boolean {
 	return false;
 }
 
+/**
+ * Closes the SQLite handle on dispose and refuses later writes, so a late
+ * shutdown task cannot reopen the database file in a deleted folder.
+ */
+class CrownSessionStore extends SqliteSessionStore {
+	private closed = false;
+
+	override close(): void {
+		this.closed = true;
+		super.close();
+	}
+
+	override getRawDb() {
+		if (this.closed) {
+			throw new Error("The session store is closed.");
+		}
+		return super.getRawDb();
+	}
+}
+
 class CrownEngineImpl implements CrownEngine {
 	private corePromise: Promise<ClineCore> | null = null;
+	private sessionStore: CrownSessionStore | null = null;
+	private disposed = false;
 	private readonly settings = new ProviderSettingsManager();
 	private messageCounter = 0;
 	private toolCounter = 0;
@@ -216,9 +240,13 @@ class CrownEngineImpl implements CrownEngine {
 
 	private async getCore(): Promise<ClineCore> {
 		if (!this.corePromise) {
+			// Crown owns the session store so dispose() can close its SQLite handle.
+			const store = new CrownSessionStore();
+			this.sessionStore = store;
 			this.corePromise = ClineCore.create({
 				backendMode: "local",
 				clientName: "crown-desktop",
+				sessionService: new CoreSessionService(store),
 				toolPolicies: CONNOR_TOOL_POLICIES,
 				capabilities: {
 					requestToolApproval: (request) => this.requestToolApproval(request),
@@ -929,16 +957,26 @@ class CrownEngineImpl implements CrownEngine {
 	}
 
 	async dispose(): Promise<void> {
-		// Any approval still waiting is a reject, never an approve.
-		this.cancelPendingApprovals();
-		if (!this.corePromise) {
+		if (this.disposed) {
 			return;
 		}
+		this.disposed = true;
+		// Any approval still waiting is a reject, never an approve.
+		this.cancelPendingApprovals();
 		try {
-			const core = await this.corePromise;
-			await core.dispose("crown_shutdown");
-		} catch {
-			// Already gone.
+			if (this.corePromise) {
+				try {
+					const core = await this.corePromise;
+					await core.dispose("crown_shutdown");
+				} catch (error) {
+					this.logError("engine shutdown failed", error);
+				}
+			}
+		} finally {
+			this.liveSessions.clear();
+			const store = this.sessionStore;
+			this.sessionStore = null;
+			store?.close();
 		}
 	}
 }
