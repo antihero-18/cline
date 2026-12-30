@@ -132,7 +132,8 @@ function toolUseResponse(
 }
 
 function nodeWriteCommand(path: string, content: string): string {
-	return `node -e "require('fs').writeFileSync('${path}', '${content}')"`;
+	const safePath = path.replace(/\\/g, "/");
+	return `node -e "require('fs').writeFileSync('${safePath}', '${content}')"`;
 }
 
 interface CollectedEvent {
