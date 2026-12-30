@@ -35,6 +35,7 @@ export const ENGINE_EVENT_CHANNELS = {
 	toolFinished: "crown:engine:event:tool-finished",
 	approvalNeeded: "crown:engine:event:approval-needed",
 	questionAsked: "crown:engine:event:question-asked",
+	planProposed: "crown:engine:event:plan-proposed",
 	error: "crown:engine:event:error",
 	turnFinished: "crown:engine:event:turn-finished",
 } as const;

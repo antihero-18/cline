@@ -9,6 +9,7 @@ import {
 } from "@cline/core";
 import { getModelsForProvider, getProvider } from "@cline/llms";
 import type {
+	AgentTool,
 	MessageWithMetadata,
 	ToolApprovalRequest,
 	ToolApprovalResult,
@@ -16,16 +17,19 @@ import type {
 } from "@cline/shared";
 import {
 	buildClineSystemPrompt,
+	createTool,
 	USER_REJECTED_TOOL_REASON,
+	zodToJsonSchema,
 } from "@cline/shared";
 import type {
 	ChatMessage,
 	ModelSelection,
 	OpenedProject,
 	ProjectSession,
+	ProposedPlan,
 	SessionMode,
 } from "../shared/api";
-import type { EngineEventName } from "../shared/ipc";
+import { type EngineEventName, submitPlanInputSchema } from "../shared/ipc";
 import {
 	CROWN_PROVIDERS,
 	type ProviderId,
@@ -99,6 +103,7 @@ const CONNOR_TOOL_POLICIES: Record<string, ToolPolicy> = {
 	read_files: { autoApprove: true },
 	search_codebase: { autoApprove: true },
 	ask_question: { autoApprove: true },
+	submit_plan: { autoApprove: true },
 };
 
 const CONNOR_IDENTITY_RULES = `# Identity
@@ -110,6 +115,13 @@ If asked what you run on, say that Crown is built on the open-source Cline engin
 Never call yourself Cline.`;
 const TIMEOUT_MESSAGE =
 	"The model did not answer in time, so the request was stopped. Try again.";
+const PLAN_MODE_RULES = `# Plan mode
+
+You are in Plan mode. Explore the project with read-only tools. Do not write code, edit files, or run commands that change anything. Do not claim that you made changes.
+
+When you have enough information, you MUST end your reply by calling the submit_plan tool with the complete plan. Do not write the plan as plain chat text. Put the summary, ordered steps, files to create or change, open questions, and verification in the tool input. After submit_plan succeeds, stop and wait for the user to review the plan.`;
+const SUBMIT_PLAN_TOOL_DESCRIPTION =
+	"Submit the finished implementation plan for user review. Use this only in Plan mode, as the last step of the turn. It does not change any files. The plan waits for the user to approve or revise it.";
 
 interface ActiveSend {
 	aborted: boolean;
@@ -141,7 +153,9 @@ function buildConnorSystemPrompt(
 		rules: CONNOR_IDENTITY_RULES,
 	});
 	// Replace the upstream identity line so the model does not read "You are Cline".
-	return base.replace(/You are Cline/g, "You are Connor").trim();
+	const prompt = base.replace(/You are Cline/g, "You are Connor").trim();
+	// Act mode must not mention submit_plan, and the tool does not exist there.
+	return mode === "plan" ? `${prompt}\n\n${PLAN_MODE_RULES}` : prompt;
 }
 
 function providerLabel(providerId: string): string {
@@ -235,8 +249,13 @@ class CrownEngineImpl implements CrownEngine {
 	private readonly pendingQuestions = new Map<string, PendingQuestion>();
 	private readonly pendingAborts = new Set<Promise<void>>();
 	private readonly inFlightRuns = new Set<Promise<unknown>>();
+	private readonly latestPlans = new Map<
+		string,
+		{ planId: string; plan: ProposedPlan }
+	>();
 	private approvalCounter = 0;
 	private questionCounter = 0;
+	private planCounter = 0;
 
 	constructor(private readonly options: CrownEngineOptions) {}
 
@@ -369,6 +388,51 @@ class CrownEngineImpl implements CrownEngine {
 				message,
 			});
 		}
+	}
+
+	/**
+	 * Builds the submit_plan tool. It only exists in Plan mode, proposes a plan,
+	 * and ends the turn. It writes nothing to disk.
+	 */
+	private createSubmitPlanTool(): AgentTool {
+		return createTool({
+			name: "submit_plan",
+			description: SUBMIT_PLAN_TOOL_DESCRIPTION,
+			inputSchema: zodToJsonSchema(submitPlanInputSchema),
+			timeoutMs: 5000,
+			retryable: false,
+			maxRetries: 0,
+			lifecycle: { completesRun: true },
+			execute: async (input: unknown, context) => {
+				const parsed = submitPlanInputSchema.safeParse(input);
+				if (!parsed.success) {
+					const details = parsed.error.issues
+						.map(
+							(issue) => `${issue.path.join(".") || "input"}: ${issue.message}`,
+						)
+						.join("; ");
+					throw new Error(`Invalid submit_plan input. ${details}`);
+				}
+				const sessionId =
+					context.sessionId?.trim() ||
+					(this.activeSends.size === 1
+						? [...this.activeSends.keys()][0]
+						: undefined);
+				if (!sessionId) {
+					throw new Error("Could not find the session that sent this plan.");
+				}
+				const planId = `plan-${++this.planCounter}`;
+				const plan: ProposedPlan = parsed.data;
+				// A new plan replaces any earlier unreviewed plan for this session.
+				this.latestPlans.set(sessionId, { planId, plan });
+				this.options.onEvent("planProposed", {
+					sessionId,
+					planId,
+					plan,
+				});
+				return "Plan submitted for user review. The turn ends now. Wait for the user to review the plan.";
+			},
+		});
 	}
 
 	private defaultSelection(): ModelSelection {
@@ -525,6 +589,7 @@ class CrownEngineImpl implements CrownEngine {
 				enableTools: true,
 				enableSpawnAgent: false,
 				enableAgentTeams: false,
+				extraTools: mode === "plan" ? [this.createSubmitPlanTool()] : [],
 			},
 		});
 		this.liveSessions.set(result.sessionId, { providerId, modelId, mode });
@@ -705,6 +770,7 @@ class CrownEngineImpl implements CrownEngine {
 				enableTools: true,
 				enableSpawnAgent: false,
 				enableAgentTeams: false,
+				extraTools: mode === "plan" ? [this.createSubmitPlanTool()] : [],
 			},
 			...(initialMessages.length > 0 ? { initialMessages } : {}),
 		});
@@ -817,6 +883,7 @@ class CrownEngineImpl implements CrownEngine {
 				enableTools: true,
 				enableSpawnAgent: false,
 				enableAgentTeams: false,
+				extraTools: mode === "plan" ? [this.createSubmitPlanTool()] : [],
 			},
 			...(initialMessages.length > 0 ? { initialMessages } : {}),
 		});

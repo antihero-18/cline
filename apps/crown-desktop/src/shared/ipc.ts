@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ResolvedTheme, ThemePreference } from "./api";
+import type { ProposedPlan, ResolvedTheme, ThemePreference } from "./api";
 import { CROWN_PROVIDER_IDS } from "./providers";
 
 export const themePreferenceSchema = z.enum(["system", "light", "dark"]);
@@ -19,6 +19,16 @@ export const modelSelectionSchema = z.strictObject({
 	providerId: providerIdSchema,
 	modelId: z.string().min(1).max(256),
 });
+
+// Plan proposal input and event. Limits stop a runaway model from flooding the UI.
+export const submitPlanInputSchema = z.strictObject({
+	summary: z.string().trim().min(1).max(1_000),
+	steps: z.array(z.string().trim().min(1).max(1_000)).min(1).max(50),
+	files: z.array(z.string().trim().min(1).max(1_024)).max(100),
+	questions: z.array(z.string().trim().min(1).max(1_000)).max(20),
+	verification: z.string().trim().min(1).max(2_000),
+});
+export const planIdSchema = z.string().min(1).max(128);
 
 export const saveProviderKeySchema = z.strictObject({
 	providerId: providerIdSchema,
@@ -124,6 +134,11 @@ export const engineEventSchemas = {
 		question: z.string().min(1).max(20_000),
 		options: z.array(z.string().min(1).max(2000)).max(5).optional(),
 	}),
+	planProposed: z.strictObject({
+		sessionId: sessionIdSchema,
+		planId: planIdSchema,
+		plan: submitPlanInputSchema,
+	}),
 	error: z.strictObject({
 		sessionId: sessionIdSchema.optional(),
 		message: z.string().min(1).max(20_000),
@@ -135,3 +150,4 @@ export const engineEventSchemas = {
 } as const;
 
 export type EngineEventName = keyof typeof engineEventSchemas;
+export type { ProposedPlan };

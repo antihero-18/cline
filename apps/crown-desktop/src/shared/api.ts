@@ -89,6 +89,14 @@ export interface ChatQuestion {
 	answer?: string;
 }
 
+export interface ProposedPlan {
+	summary: string;
+	steps: string[];
+	files: string[];
+	questions: string[];
+	verification: string;
+}
+
 export interface ChatTurnModel {
 	providerId: ProviderId;
 	providerLabel: string;
@@ -149,6 +157,12 @@ export type EngineEvent =
 			requestId: string;
 			question: string;
 			options?: string[];
+	  }
+	| {
+			type: "planProposed";
+			sessionId: string;
+			planId: string;
+			plan: ProposedPlan;
 	  }
 	| {
 			type: "error";
