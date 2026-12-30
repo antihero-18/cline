@@ -146,6 +146,39 @@ function providerLabel(providerId: string): string {
 	return CROWN_PROVIDERS.find((p) => p.id === providerId)?.label ?? providerId;
 }
 
+function planModeCommandAllowed(command: string): boolean {
+	const trimmed = command.trim();
+	if (!trimmed) return false;
+	// Disallowed fragments: redirections, pipes, chaining, substitution, here-strings, variable assignment, -OutFile.
+	if (/[<>]/.test(trimmed)) return false;
+	if (/[&;|`]/.test(trimmed)) return false;
+	if (/\$\(/.test(trimmed)) return false;
+	if (/\$\w+\s*=/.test(trimmed)) return false;
+	if (/@['"]/.test(trimmed)) return false;
+	if (/-outfile\b/i.test(trimmed)) return false;
+	// Allowed commands only.
+	const allowed = new Set([
+		"dir",
+		"ls",
+		"get-childitem",
+		"type",
+		"cat",
+		"get-content",
+		"pwd",
+		"where",
+		"rg",
+	]);
+	const parts = trimmed.split(/\s+/);
+	const cmd = (parts[0] ?? "").toLowerCase();
+	if (allowed.has(cmd)) return true;
+	// git with status, log, diff, show, branch only.
+	if (cmd === "git") {
+		const sub = parts[1]?.toLowerCase();
+		return ["status", "log", "diff", "show", "branch"].includes(sub ?? "");
+	}
+	return false;
+}
+
 class CrownEngineImpl implements CrownEngine {
 	private corePromise: Promise<ClineCore> | null = null;
 	private readonly settings = new ProviderSettingsManager();
@@ -453,6 +486,18 @@ class CrownEngineImpl implements CrownEngine {
 		request: ToolApprovalRequest,
 	): Promise<ToolApprovalResult> {
 		const requestId = `approval-${++this.approvalCounter}`;
+		const live = this.liveSessions.get(request.sessionId);
+		if (live?.mode === "plan" && request.toolName === "run_commands") {
+			const input = request.input as { commands?: string[] } | null;
+			const commands = Array.isArray(input?.commands) ? input.commands : [];
+			const disallowed = commands.some((cmd) => !planModeCommandAllowed(cmd));
+			if (disallowed) {
+				return Promise.resolve({
+					approved: false,
+					reason: "Plan mode is read-only. Put this in your plan instead.",
+				});
+			}
+		}
 		return new Promise<ToolApprovalResult>((resolve) => {
 			this.pendingApprovals.set(requestId, {
 				sessionId: request.sessionId,
