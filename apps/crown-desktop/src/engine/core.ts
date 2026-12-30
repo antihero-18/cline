@@ -233,6 +233,8 @@ class CrownEngineImpl implements CrownEngine {
 	private readonly modelNames = new Map<string, Map<string, string>>();
 	private readonly pendingApprovals = new Map<string, PendingApproval>();
 	private readonly pendingQuestions = new Map<string, PendingQuestion>();
+	private readonly pendingAborts = new Set<Promise<void>>();
+	private readonly inFlightRuns = new Set<Promise<unknown>>();
 	private approvalCounter = 0;
 	private questionCounter = 0;
 
@@ -848,6 +850,7 @@ class CrownEngineImpl implements CrownEngine {
 		const timedOut = new Promise<"timeout">((resolve) => {
 			timer = setTimeout(() => {
 				if (active.aborted) return;
+				active.aborted = true;
 				active.silenced = true;
 				resolve("timeout");
 			}, timeoutMs);
@@ -857,12 +860,18 @@ class CrownEngineImpl implements CrownEngine {
 		let failure: unknown = null;
 		const run = (async (): Promise<"done"> => {
 			try {
+				if (active.aborted) {
+					return "done";
+				}
 				const target = await this.targetModel(sessionId, selection);
 				await this.ensureSessionModel(
 					sessionId,
 					target.providerId,
 					target.modelId,
 				);
+				if (active.aborted) {
+					return "done";
+				}
 				this.options.onEvent("turnStarted", {
 					sessionId,
 					providerId: target.providerId,
@@ -884,6 +893,10 @@ class CrownEngineImpl implements CrownEngine {
 			}
 			return "done";
 		})();
+		this.inFlightRuns.add(run);
+		void run.then(() => {
+			this.inFlightRuns.delete(run);
+		});
 
 		const outcome = await Promise.race([run, interrupted, timedOut]);
 		if (timer) clearTimeout(timer);
@@ -910,9 +923,7 @@ class CrownEngineImpl implements CrownEngine {
 					sessionId,
 					stopReason: "timeout",
 				});
-				void core.abort(sessionId).catch((error: unknown) => {
-					this.logError(`abort after timeout failed (${sessionId})`, error);
-				});
+				await this.abortCore(core, sessionId);
 				return;
 			}
 			if (failure) {
@@ -940,6 +951,18 @@ class CrownEngineImpl implements CrownEngine {
 		}
 	}
 
+	private async abortCore(core: ClineCore, sessionId: string): Promise<void> {
+		const aborting = core.abort(sessionId).catch((error: unknown) => {
+			this.logError(`abort failed (session ${sessionId})`, error);
+		});
+		this.pendingAborts.add(aborting);
+		try {
+			await aborting;
+		} finally {
+			this.pendingAborts.delete(aborting);
+		}
+	}
+
 	async abort(sessionId: string): Promise<void> {
 		this.rejectApprovalsForSession(sessionId);
 		const active = this.activeSends.get(sessionId);
@@ -949,11 +972,7 @@ class CrownEngineImpl implements CrownEngine {
 			active.interrupt();
 		}
 		const core = await this.getCore();
-		try {
-			await core.abort(sessionId);
-		} catch (error) {
-			this.logError(`abort failed (session ${sessionId})`, error);
-		}
+		await this.abortCore(core, sessionId);
 	}
 
 	async dispose(): Promise<void> {
@@ -965,11 +984,32 @@ class CrownEngineImpl implements CrownEngine {
 		this.cancelPendingApprovals();
 		try {
 			if (this.corePromise) {
+				let core: ClineCore | null = null;
 				try {
-					const core = await this.corePromise;
-					await core.dispose("crown_shutdown");
+					core = await this.corePromise;
 				} catch (error) {
 					this.logError("engine shutdown failed", error);
+				}
+				if (core) {
+					const activeCore = core;
+					// Stop every running turn and wait for the aborts to finish.
+					const activeSessionIds = [...this.activeSends.keys()];
+					for (const active of this.activeSends.values()) {
+						active.aborted = true;
+						active.silenced = true;
+						active.interrupt();
+					}
+					await Promise.allSettled(
+						activeSessionIds.map((id) => this.abortCore(activeCore, id)),
+					);
+					await Promise.allSettled([...this.pendingAborts]);
+					try {
+						await core.dispose("crown_shutdown");
+					} catch (error) {
+						this.logError("engine shutdown failed", error);
+					}
+					// Let timed-out or stopped turns settle before the store closes.
+					await Promise.allSettled([...this.inFlightRuns]);
 				}
 			}
 		} finally {
