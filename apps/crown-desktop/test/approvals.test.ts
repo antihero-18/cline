@@ -718,4 +718,143 @@ describe("Plan and Act", () => {
 			await engine.dispose();
 		}
 	}, 60_000);
+
+	test("plan mode refuses commands outside the read-only allowlist without an approval card", async () => {
+		await createProviderService().saveKey(
+			"anthropic",
+			"crown-plan-refuse-list",
+		);
+		const refusedCommands = [
+			'Set-Content demo.txt "hello"',
+			'set-content demo.txt "hello"',
+			'Add-Content demo.txt "hello"',
+			"Out-File demo.txt",
+			"out-file demo.txt",
+			"New-Item demo.txt",
+			"new-item demo.txt",
+			"dir > demo.txt",
+			"dir >> demo.txt",
+			"type README.md < demo.txt",
+			"dir | Out-File demo.txt",
+			"@'\nhello\n'@ | Set-Content demo.txt",
+			"node -e \"require('fs').writeFileSync('demo.txt','x')\"",
+			"python -c \"open('demo.txt','w').write('x')\"",
+			"Invoke-WebRequest https://example.com -OutFile demo.txt",
+			"invoke-webrequest https://example.com -outfile demo.txt",
+			"git commit -m test",
+			"git checkout main",
+			"GIT COMMIT -m test",
+			"rm demo.txt",
+			"del demo.txt",
+			"DEL demo.txt",
+			"mkdir newdir",
+			"cmd /c dir",
+			"cmd /c del demo.txt",
+			"cmd.exe /c mkdir newdir",
+			"CMD /C del demo.txt",
+			"dir\nnode -e \"require('fs').writeFileSync('demo.txt','x')\"",
+		];
+		const events: CollectedEvent[] = [];
+		let pendingCommand: string | null = null;
+		let toolServed = false;
+		let callCount = 0;
+		const engine = createSessionEngine(events, () => {
+			if (pendingCommand !== null && !toolServed) {
+				toolServed = true;
+				callCount += 1;
+				return toolUseResponse(
+					"run_commands",
+					{ commands: [pendingCommand] },
+					`toolu_refuse_${callCount}`,
+				);
+			}
+			return textResponse(["Done."]);
+		});
+		try {
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+			});
+			for (const command of refusedCommands) {
+				pendingCommand = command;
+				toolServed = false;
+				events.length = 0;
+				await engine.send(sessionId, `Run: ${command}`);
+				expect(
+					events.filter((event) => event.name === "approvalNeeded"),
+				).toEqual([]);
+				const finished = events.find((event) => event.name === "toolFinished");
+				expect(finished?.payload.isError).toBe(true);
+				expect(String(finished?.payload.result).toLowerCase()).toContain(
+					"plan mode",
+				);
+			}
+			expect(existsSync(join(projectDir, "demo.txt"))).toBe(false);
+			expect(existsSync(join(projectDir, "newdir"))).toBe(false);
+		} finally {
+			await engine.dispose();
+		}
+	}, 120_000);
+
+	test("plan mode still allows allowlisted read-only commands through approval", async () => {
+		await createProviderService().saveKey("anthropic", "crown-plan-allow-list");
+		const allowedCommands = [
+			"dir",
+			"DIR",
+			"Get-ChildItem",
+			"GET-CHILDITEM -Force",
+			"git status",
+			"GIT STATUS",
+			"ls",
+			"PWD",
+			"type README.md",
+			"cat README.md",
+			"Get-Content README.md",
+			"get-content README.md",
+			"where node",
+			"rg Crown",
+			"git log",
+			"git diff",
+			"git show",
+			"git branch",
+			"git branch -a",
+		];
+		const events: CollectedEvent[] = [];
+		let pendingCommand: string | null = null;
+		let toolServed = false;
+		let callCount = 0;
+		const engine = createSessionEngine(events, () => {
+			if (pendingCommand !== null && !toolServed) {
+				toolServed = true;
+				callCount += 1;
+				return toolUseResponse(
+					"run_commands",
+					{ commands: [pendingCommand] },
+					`toolu_allow_${callCount}`,
+				);
+			}
+			return textResponse(["Done."]);
+		});
+		try {
+			const { sessionId } = await engine.startSession({
+				projectPath: projectDir,
+			});
+			for (const command of allowedCommands) {
+				pendingCommand = command;
+				toolServed = false;
+				events.length = 0;
+				const sending = engine.send(sessionId, `Run: ${command}`);
+				const approval = await waitForEvent(events, "approvalNeeded");
+				expect(approval.payload.toolName).toBe("run_commands");
+				expect(approval.payload.input).toEqual({ commands: [command] });
+				engine.reject(sessionId, String(approval.payload.requestId));
+				await sending;
+				const finished = events.find((event) => event.name === "toolFinished");
+				expect(JSON.stringify(finished?.payload.result)).toContain(
+					"rejected by the user",
+				);
+			}
+		} finally {
+			await engine.dispose();
+		}
+	}, 120_000);
 });

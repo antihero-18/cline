@@ -149,6 +149,8 @@ function providerLabel(providerId: string): string {
 function planModeCommandAllowed(command: string): boolean {
 	const trimmed = command.trim();
 	if (!trimmed) return false;
+	// A newline can start a second command on a shell.
+	if (/[\r\n\0]/.test(trimmed)) return false;
 	// Disallowed fragments: redirections, pipes, chaining, substitution, here-strings, variable assignment, -OutFile.
 	if (/[<>]/.test(trimmed)) return false;
 	if (/[&;|`]/.test(trimmed)) return false;
@@ -156,6 +158,7 @@ function planModeCommandAllowed(command: string): boolean {
 	if (/\$\w+\s*=/.test(trimmed)) return false;
 	if (/@['"]/.test(trimmed)) return false;
 	if (/-outfile\b/i.test(trimmed)) return false;
+	if (/--output(=|\s|$)/i.test(trimmed)) return false;
 	// Allowed commands only.
 	const allowed = new Set([
 		"dir",
@@ -170,11 +173,27 @@ function planModeCommandAllowed(command: string): boolean {
 	]);
 	const parts = trimmed.split(/\s+/);
 	const cmd = (parts[0] ?? "").toLowerCase();
-	if (allowed.has(cmd)) return true;
+	if (allowed.has(cmd)) {
+		// rg --pre runs an arbitrary command on each file.
+		if (cmd === "rg" && /(^|\s)--pre(=|\s|$)/i.test(trimmed)) return false;
+		return true;
+	}
 	// git with status, log, diff, show, branch only.
 	if (cmd === "git") {
 		const sub = parts[1]?.toLowerCase();
-		return ["status", "log", "diff", "show", "branch"].includes(sub ?? "");
+		if (!["status", "log", "diff", "show", "branch"].includes(sub ?? "")) {
+			return false;
+		}
+		// External diff drivers run commands.
+		if (/--ext-diff\b|--textconv\b/i.test(trimmed)) return false;
+		// git branch with a positional argument creates or deletes a branch.
+		if (
+			sub === "branch" &&
+			parts.slice(2).some((arg) => !arg.startsWith("-"))
+		) {
+			return false;
+		}
+		return true;
 	}
 	return false;
 }
