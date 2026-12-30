@@ -131,6 +131,10 @@ function toolUseResponse(
 	]);
 }
 
+function nodeWriteCommand(path: string, content: string): string {
+	return `node -e "require('fs').writeFileSync('${path}', '${content}')"`;
+}
+
 interface CollectedEvent {
 	name: string;
 	payload: Record<string, unknown>;
@@ -382,7 +386,9 @@ describe("Approval rules", () => {
 			expect(existsSync(target)).toBe(false);
 			engine.approve(sessionId, String(approval.payload.requestId));
 			await sending;
-			expect(readFileSync(target, "utf8")).toBe("hello\n");
+			expect(readFileSync(target, "utf8").replace(/\r\n/g, "\n")).toBe(
+				"hello\n",
+			);
 		} finally {
 			await engine.dispose();
 		}
@@ -445,14 +451,14 @@ describe("Approval rules", () => {
 			if (calls === 1) {
 				return toolUseResponse(
 					"run_commands",
-					{ commands: [`echo bad > "${rejectedPath}"`] },
+					{ commands: [nodeWriteCommand(rejectedPath, "bad")] },
 					"toolu_cmd_1",
 				);
 			}
 			if (calls === 2) {
 				return toolUseResponse(
 					"run_commands",
-					{ commands: [`echo ok > "${approvedPath}"`] },
+					{ commands: [nodeWriteCommand(approvedPath, "ok")] },
 					"toolu_cmd_2",
 				);
 			}
@@ -471,7 +477,7 @@ describe("Approval rules", () => {
 			const second = await waitForEvent(events, "approvalNeeded", 2);
 			expect(existsSync(rejectedPath)).toBe(false);
 			expect(second.payload.input).toEqual({
-				commands: [`echo ok > "${approvedPath}"`],
+				commands: [nodeWriteCommand(approvedPath, "ok")],
 			});
 			engine.approve(sessionId, String(second.payload.requestId));
 			await sending;
@@ -676,7 +682,7 @@ describe("Plan and Act", () => {
 	test("plan mode cannot change files; Switch to Act runs the same command after approval", async () => {
 		await createProviderService().saveKey("anthropic", "crown-plan-mode");
 		const target = join(projectDir, "plan-file.txt");
-		const command = `touch "${target}"`;
+		const command = nodeWriteCommand(target, "ok");
 		const requestBodies: string[] = [];
 		const events: CollectedEvent[] = [];
 		let calls = 0;
@@ -709,7 +715,7 @@ describe("Plan and Act", () => {
 			);
 			expect(planFinished?.payload.isError).toBe(true);
 			expect(JSON.stringify(planFinished?.payload.result)).toContain(
-				"blocked in plan mode",
+				"Plan mode is read-only",
 			);
 
 			events.length = 0;
