@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	engineEventSchemas,
 	engineRequestSchemas,
+	planDecisionSchema,
 	projectPathSchema,
 	saveProviderKeySchema,
 	themePreferenceSchema,
@@ -108,6 +109,49 @@ describe("IPC validation", () => {
 				mode: "yolo",
 			}).success,
 		).toBe(false);
+	});
+
+	test("validates plan decision payloads", () => {
+		expect(
+			planDecisionSchema.safeParse({
+				planId: "plan-1",
+				decision: "approve_auto",
+			}).success,
+		).toBe(true);
+		expect(
+			planDecisionSchema.safeParse({
+				planId: "plan-1",
+				decision: "reject",
+				comment: "x".repeat(2000),
+			}).success,
+		).toBe(true);
+		expect(
+			planDecisionSchema.safeParse({
+				planId: "plan-1",
+				decision: "reject",
+				comment: "x".repeat(2001),
+			}).success,
+		).toBe(false);
+		expect(
+			planDecisionSchema.safeParse({ planId: "plan-1", decision: "yolo" })
+				.success,
+		).toBe(false);
+		expect(
+			planDecisionSchema.safeParse({ planId: "", decision: "approve" }).success,
+		).toBe(false);
+		expect(
+			planDecisionSchema.safeParse({
+				planId: "plan-1",
+				decision: "approve",
+				extra: true,
+			}).success,
+		).toBe(false);
+		expect(
+			engineRequestSchemas.planDecision.safeParse({
+				planId: "plan-1",
+				decision: "approve",
+			}).success,
+		).toBe(true);
 	});
 
 	test("refuses malformed engine events", () => {

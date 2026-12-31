@@ -4,8 +4,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { PlanCard } from "../src/renderer/src/components/PlanCard";
 import {
 	addPlanToTurn,
+	hasOpenPlan,
 	hiddenPlanFileCount,
 	planActionsDisabled,
+	setPlanDecision,
 	supersedeAllPlans,
 	visiblePlanFiles,
 } from "../src/renderer/src/lib/plan";
@@ -14,6 +16,9 @@ import type {
 	ChatPlanEntry,
 	ProposedPlan,
 } from "../src/shared/api";
+
+const folder = "C:\\work\\demo";
+const onDecision = () => true;
 
 const samplePlan: ProposedPlan = {
 	summary: "Add a greeting file.",
@@ -81,12 +86,31 @@ describe("plan chat state", () => {
 		expect(plans.every((entry) => entry.superseded)).toBe(true);
 	});
 
-	test("plan actions are disabled while a turn is running", () => {
-		const open: Pick<ChatPlanEntry, "superseded"> = { superseded: false };
+	test("plan actions are disabled while a turn is running and after a decision", () => {
+		const open: Pick<ChatPlanEntry, "superseded" | "decision"> = {
+			superseded: false,
+		};
 		expect(planActionsDisabled(open, true)).toBe(true);
 		expect(planActionsDisabled(open, false)).toBe(false);
 		expect(planActionsDisabled({ superseded: true }, false)).toBe(true);
 		expect(planActionsDisabled({ superseded: true }, true)).toBe(true);
+		expect(
+			planActionsDisabled({ superseded: false, decision: "approve" }, false),
+		).toBe(true);
+	});
+
+	test("a decision marks the plan and closes it for more decisions", () => {
+		const withPlan = addPlanToTurn(
+			baseMessages(),
+			"turn-1",
+			"plan-1",
+			samplePlan,
+		);
+		expect(hasOpenPlan(withPlan)).toBe(true);
+		const decided = setPlanDecision(withPlan, "plan-1", "approve_auto");
+		const entry = decided.flatMap((message) => message.plans ?? [])[0];
+		expect(entry?.decision).toBe("approve_auto");
+		expect(hasOpenPlan(decided)).toBe(false);
 	});
 
 	test("long file lists collapse after 6 entries", () => {
@@ -106,6 +130,8 @@ describe("PlanCard rendering", () => {
 		const html = renderToStaticMarkup(
 			React.createElement(PlanCard, {
 				running: false,
+				folder,
+				onDecision,
 				entry: {
 					planId: "plan-1",
 					superseded: false,
@@ -129,31 +155,47 @@ describe("PlanCard rendering", () => {
 		expect(html).not.toContain("Open questions");
 	});
 
-	test("renders buttons in order with tooltips and no default focus", () => {
+	test("renders buttons in order with no default focus", () => {
 		const html = renderToStaticMarkup(
 			React.createElement(PlanCard, {
 				running: false,
+				folder,
+				onDecision,
 				entry: { planId: "plan-1", superseded: false, plan: samplePlan },
 			}),
 		);
-		const reject = html.indexOf("Reject");
+		const reject = html.indexOf(">Reject<");
 		const comment = html.indexOf("Approve with comment");
 		const auto = html.indexOf("Approve and switch to auto mode");
 		expect(reject).toBeGreaterThan(-1);
 		expect(comment).toBeGreaterThan(reject);
 		expect(auto).toBeGreaterThan(comment);
-		expect(html.match(/Wired up in the next step/g)?.length).toBe(3);
-		expect(html).toContain('aria-disabled="true"');
+		expect(html).not.toContain("Wired up in the next step");
+		expect(html).not.toContain('aria-disabled="true"');
 		expect(html.toLowerCase()).not.toContain("autofocus");
 		expect(html).toContain(
 			"Auto mode only auto-approves file edits inside this project.",
 		);
 	});
 
+	test("disables the buttons while a turn is running", () => {
+		const html = renderToStaticMarkup(
+			React.createElement(PlanCard, {
+				running: true,
+				folder,
+				onDecision,
+				entry: { planId: "plan-1", superseded: false, plan: samplePlan },
+			}),
+		);
+		expect(html.match(/aria-disabled="true"/g)?.length).toBe(3);
+	});
+
 	test("shows open questions only when present", () => {
 		const html = renderToStaticMarkup(
 			React.createElement(PlanCard, {
 				running: false,
+				folder,
+				onDecision,
 				entry: {
 					planId: "plan-1",
 					superseded: false,
@@ -169,6 +211,8 @@ describe("PlanCard rendering", () => {
 		const html = renderToStaticMarkup(
 			React.createElement(PlanCard, {
 				running: false,
+				folder,
+				onDecision,
 				entry: { planId: "plan-1", superseded: true, plan: samplePlan },
 			}),
 		);
@@ -177,5 +221,32 @@ describe("PlanCard rendering", () => {
 		expect(html).not.toContain("Reject");
 		expect(html).not.toContain("Approve and switch to auto mode");
 		expect(html).toContain("Add a greeting file.");
+	});
+
+	test("decided plans show their status and no buttons", () => {
+		const cases: Array<[ChatPlanEntry["decision"], string]> = [
+			["reject", "Rejected"],
+			["approve", "Approved"],
+			["approve_auto", "Approved (auto)"],
+		];
+		for (const [decision, label] of cases) {
+			const html = renderToStaticMarkup(
+				React.createElement(PlanCard, {
+					running: false,
+					folder,
+					onDecision,
+					entry: {
+						planId: "plan-1",
+						superseded: false,
+						decision,
+						plan: samplePlan,
+					},
+				}),
+			);
+			expect(html).toContain(label);
+			expect(html).not.toContain("Waiting for review");
+			expect(html).not.toContain(">Reject<");
+			expect(html).not.toContain("Approve with comment");
+		}
 	});
 });

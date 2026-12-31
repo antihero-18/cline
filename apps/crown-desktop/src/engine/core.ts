@@ -25,6 +25,8 @@ import type {
 	ChatMessage,
 	ModelSelection,
 	OpenedProject,
+	PlanDecision,
+	PlanDecisionResult,
 	ProjectSession,
 	ProposedPlan,
 	SessionMode,
@@ -35,6 +37,7 @@ import {
 	type ProviderId,
 	pickDefaultModelId,
 } from "../shared/providers";
+import { allTargetsInsideProject } from "./auto-approve";
 import { redactSecrets } from "./redact";
 import { toChatMessages } from "./transcript";
 
@@ -47,6 +50,8 @@ interface SessionModel {
 
 interface LiveSessionModel extends SessionModel {
 	mode: SessionMode;
+	projectPath: string;
+	autoApprove: boolean;
 }
 
 interface PendingApproval {
@@ -80,6 +85,11 @@ export interface CrownEngine {
 	setMode(sessionId: string, mode: SessionMode): Promise<void>;
 	approve(sessionId: string, requestId: string): void;
 	reject(sessionId: string, requestId: string): void;
+	planDecision(
+		planId: string,
+		decision: PlanDecision,
+		comment?: string,
+	): Promise<PlanDecisionResult>;
 	answerQuestion(sessionId: string, requestId: string, answer: string): void;
 	cancelPendingApprovals(): void;
 	dispose(): Promise<void>;
@@ -138,6 +148,20 @@ function errorMessage(error: unknown): string {
 		return error;
 	}
 	return "Connor could not finish the request.";
+}
+
+function rejectedPlanMessage(comment?: string): string {
+	const reason = comment?.trim();
+	return reason
+		? `The plan was rejected. Reason: ${reason}`
+		: "The plan was rejected.";
+}
+
+function approvedPlanMessage(comment?: string): string {
+	const note = comment?.trim();
+	return note
+		? `Plan approved. Comment: ${note}. Go ahead.`
+		: "Plan approved. Go ahead.";
 }
 
 function buildConnorSystemPrompt(
@@ -592,15 +616,33 @@ class CrownEngineImpl implements CrownEngine {
 				extraTools: mode === "plan" ? [this.createSubmitPlanTool()] : [],
 			},
 		});
-		this.liveSessions.set(result.sessionId, { providerId, modelId, mode });
+		this.liveSessions.set(result.sessionId, {
+			providerId,
+			modelId,
+			mode,
+			projectPath,
+			autoApprove: false,
+		});
 		return { sessionId: result.sessionId };
 	}
 
-	private requestToolApproval(
+	private async requestToolApproval(
 		request: ToolApprovalRequest,
 	): Promise<ToolApprovalResult> {
 		const requestId = `approval-${++this.approvalCounter}`;
 		const live = this.liveSessions.get(request.sessionId);
+		if (
+			live?.mode === "act" &&
+			live.autoApprove &&
+			(request.toolName === "editor" || request.toolName === "apply_patch") &&
+			(await allTargetsInsideProject(
+				live.projectPath,
+				request.toolName,
+				request.input,
+			))
+		) {
+			return { approved: true };
+		}
 		if (live?.mode === "plan" && request.toolName === "run_commands") {
 			const input = request.input as { commands?: string[] } | null;
 			const commands = Array.isArray(input?.commands) ? input.commands : [];
@@ -628,6 +670,53 @@ class CrownEngineImpl implements CrownEngine {
 
 	approve(sessionId: string, requestId: string): void {
 		this.resolveApproval(sessionId, requestId, { approved: true });
+	}
+
+	async planDecision(
+		planId: string,
+		decision: PlanDecision,
+		comment?: string,
+	): Promise<PlanDecisionResult> {
+		const sessionId = [...this.latestPlans.entries()].find(
+			([, entry]) => entry.planId === planId,
+		)?.[0];
+		if (!sessionId) {
+			return { accepted: false };
+		}
+		// A plan can be decided exactly once. Remove it before any await starts.
+		this.latestPlans.delete(sessionId);
+		const message =
+			decision === "reject"
+				? rejectedPlanMessage(comment)
+				: approvedPlanMessage(decision === "approve" ? comment : undefined);
+		setTimeout(() => {
+			void (async () => {
+				try {
+					if (decision !== "reject") {
+						await this.setMode(sessionId, "act");
+						if (decision === "approve_auto") {
+							const live = this.liveSessions.get(sessionId);
+							if (live) {
+								this.liveSessions.set(sessionId, {
+									...live,
+									autoApprove: true,
+								});
+							}
+						}
+					}
+					await this.send(sessionId, message);
+				} catch (error) {
+					const text = redactSecrets(errorMessage(error));
+					this.logError(`plan decision failed (session ${sessionId})`, text);
+					this.options.onEvent("error", { sessionId, message: text });
+					this.options.onEvent("turnFinished", {
+						sessionId,
+						stopReason: "error",
+					});
+				}
+			})();
+		}, 0);
+		return { accepted: true, decision, message };
 	}
 
 	reject(sessionId: string, requestId: string): void {
@@ -669,6 +758,8 @@ class CrownEngineImpl implements CrownEngine {
 	}
 
 	cancelPendingApprovals(): void {
+		// Closing the window or losing the renderer rejects any waiting plan.
+		this.latestPlans.clear();
 		for (const [requestId, pending] of [...this.pendingApprovals]) {
 			this.pendingApprovals.delete(requestId);
 			pending.resolve({ approved: false, reason: USER_REJECTED_TOOL_REASON });
@@ -721,6 +812,9 @@ class CrownEngineImpl implements CrownEngine {
 		}
 		const current = this.liveSessions.get(sessionId);
 		if (current?.mode === mode) {
+			if (mode === "act" && current.autoApprove) {
+				this.liveSessions.set(sessionId, { ...current, autoApprove: false });
+			}
 			return;
 		}
 		// A session that is not live yet starts in Plan mode, so there is
@@ -778,6 +872,8 @@ class CrownEngineImpl implements CrownEngine {
 			providerId: target.providerId,
 			modelId: target.modelId,
 			mode,
+			projectPath: targetPath,
+			autoApprove: false,
 		});
 	}
 
@@ -861,6 +957,7 @@ class CrownEngineImpl implements CrownEngine {
 		}
 		const target = resolve(projectPath);
 		const mode = current?.mode ?? DEFAULT_MODE;
+		const autoApprove = current?.autoApprove ?? false;
 		if (current) {
 			try {
 				await core.stop(sessionId);
@@ -887,7 +984,13 @@ class CrownEngineImpl implements CrownEngine {
 			},
 			...(initialMessages.length > 0 ? { initialMessages } : {}),
 		});
-		this.liveSessions.set(sessionId, { providerId, modelId, mode });
+		this.liveSessions.set(sessionId, {
+			providerId,
+			modelId,
+			mode,
+			projectPath: target,
+			autoApprove,
+		});
 	}
 
 	async send(
@@ -895,6 +998,8 @@ class CrownEngineImpl implements CrownEngine {
 		text: string,
 		selection?: ModelSelection,
 	): Promise<void> {
+		// A new message supersedes any plan that was waiting for review.
+		this.latestPlans.delete(sessionId);
 		const core = await this.getCore();
 		const messageId = `msg-${++this.messageCounter}`;
 		this.currentMessageIds.set(sessionId, messageId);
@@ -1031,6 +1136,8 @@ class CrownEngineImpl implements CrownEngine {
 	}
 
 	async abort(sessionId: string): Promise<void> {
+		// Switching away while a plan waits rejects that plan and runs nothing.
+		this.latestPlans.delete(sessionId);
 		this.rejectApprovalsForSession(sessionId);
 		const active = this.activeSends.get(sessionId);
 		if (active) {

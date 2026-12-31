@@ -7,6 +7,8 @@ import type {
 	ModelSelection,
 	OpenedProject,
 	OpenProjectResult,
+	PlanDecision,
+	PlanDecisionResult,
 	ProjectSession,
 	ProviderKeyStatus,
 	ProviderModels,
@@ -132,6 +134,13 @@ const api: CrownApi = {
 			sessionId,
 			requestId,
 		}) as Promise<void>,
+
+	planDecision: (planId: string, decision: PlanDecision, comment?: string) =>
+		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.planDecision, {
+			planId,
+			decision,
+			...(comment !== undefined ? { comment } : {}),
+		}) as Promise<PlanDecisionResult>,
 
 	answerQuestion: (sessionId: string, requestId: string, answer: string) =>
 		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.answerQuestion, {

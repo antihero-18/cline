@@ -5,6 +5,7 @@ import type {
 	ChatToolActivity,
 	ChatTurnModel,
 	ModelSelection,
+	PlanDecision,
 	ProjectSession,
 	ProposedPlan,
 	ProviderKeyStatus,
@@ -18,7 +19,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatTranscript } from "@/components/ChatTranscript";
 import { Button } from "@/components/ui/button";
 import { WorkspaceSidebar } from "@/components/WorkspaceSidebar";
-import { addPlanToTurn, supersedeAllPlans } from "@/lib/plan";
+import {
+	addPlanToTurn,
+	hasOpenPlan,
+	setPlanDecision,
+	supersedeAllPlans,
+} from "@/lib/plan";
 import { useMediaQuery } from "@/lib/useMediaQuery";
 
 interface WorkspaceScreenProps {
@@ -101,6 +107,7 @@ export function WorkspaceScreen({
 	const [messages, setMessages] = useState<ChatMessage[]>([]);
 	const [selection, setSelection] = useState<ModelSelection | null>(null);
 	const [mode, setMode] = useState<SessionMode>("plan");
+	const [autoMode, setAutoMode] = useState(false);
 	const [input, setInput] = useState("");
 	const [running, setRunning] = useState(false);
 	const [loading, setLoading] = useState(true);
@@ -114,6 +121,8 @@ export function WorkspaceScreen({
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const nearBottomRef = useRef(true);
 	const lastSignalRef = useRef(newTaskSignal);
+	const messagesRef = useRef(messages);
+	messagesRef.current = messages;
 
 	const hasApiKey = useMemo(
 		() => keyStatuses?.some((status) => status.hasKey) ?? false,
@@ -156,6 +165,7 @@ export function WorkspaceScreen({
 		setError(null);
 		setRunning(false);
 		setMode("plan");
+		setAutoMode(false);
 		setLoading(true);
 		Promise.all([
 			window.crown.listModels(),
@@ -193,6 +203,15 @@ export function WorkspaceScreen({
 
 	const startNewTask = useCallback(() => {
 		if (running) return;
+		const previous = activeSessionRef.current;
+		if (previous) {
+			// Leaving a session with a waiting plan rejects that plan.
+			if (hasOpenPlan(messagesRef.current)) {
+				void window.crown.abort(previous).catch(() => undefined);
+			} else if (autoMode) {
+				void window.crown.setMode(previous, "plan").catch(() => undefined);
+			}
+		}
 		activeSessionRef.current = null;
 		streamingIdRef.current = null;
 		stopRequestedRef.current = false;
@@ -201,8 +220,9 @@ export function WorkspaceScreen({
 		setInput("");
 		setError(null);
 		setMode("plan");
+		setAutoMode(false);
 		setSidebarOpen(false);
-	}, [running]);
+	}, [running, autoMode]);
 
 	useEffect(() => {
 		if (newTaskSignal !== lastSignalRef.current) {
@@ -547,16 +567,68 @@ export function WorkspaceScreen({
 			const sessionId = activeSessionRef.current;
 			if (!sessionId) {
 				setMode(next);
+				if (next === "plan") setAutoMode(false);
 				return;
 			}
 			try {
 				await window.crown.setMode(sessionId, next);
 				setMode(next);
+				if (next === "plan") setAutoMode(false);
 			} catch (err) {
 				setError(errorMessage(err));
 			}
 		},
 		[running, mode],
+	);
+
+	const turnOffAuto = useCallback(async () => {
+		const sessionId = activeSessionRef.current;
+		if (sessionId) {
+			try {
+				// Mode Act is already on; this call turns auto mode off.
+				await window.crown.setMode(sessionId, "act");
+			} catch (err) {
+				setError(errorMessage(err));
+				return;
+			}
+		}
+		setAutoMode(false);
+	}, []);
+
+	const decidePlan = useCallback(
+		async (planId: string, decision: PlanDecision, comment?: string) => {
+			const sessionId = activeSessionRef.current;
+			if (!sessionId || running) return false;
+			try {
+				const result = await window.crown.planDecision(
+					planId,
+					decision,
+					comment,
+				);
+				if (!result.accepted || !result.message) return false;
+				if (decision !== "reject") setMode("act");
+				if (decision === "approve_auto") setAutoMode(true);
+				const streamId = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+				streamingIdRef.current = streamId;
+				stopRequestedRef.current = false;
+				nearBottomRef.current = true;
+				setMessages((prev) => [
+					...setPlanDecision(prev, planId, decision),
+					{
+						id: `user-${Date.now()}`,
+						role: "user",
+						text: result.message ?? "",
+					},
+					{ id: streamId, role: "assistant", text: "", tools: [] },
+				]);
+				setRunning(true);
+				return true;
+			} catch (err) {
+				setError(errorMessage(err));
+				return false;
+			}
+		},
+		[running],
 	);
 
 	const stop = useCallback(async () => {
@@ -579,7 +651,16 @@ export function WorkspaceScreen({
 		async (sessionId: string) => {
 			if (running) return;
 			setSidebarOpen(false);
+			const previous = activeSessionRef.current;
+			if (previous && previous !== sessionId) {
+				if (hasOpenPlan(messagesRef.current)) {
+					await window.crown.abort(previous).catch(() => undefined);
+				} else if (autoMode) {
+					await window.crown.setMode(previous, "plan").catch(() => undefined);
+				}
+			}
 			activeSessionRef.current = sessionId;
+			setAutoMode(false);
 			streamingIdRef.current = null;
 			nearBottomRef.current = true;
 			setActiveSessionId(sessionId);
@@ -601,7 +682,7 @@ export function WorkspaceScreen({
 				setLoadingSession(false);
 			}
 		},
-		[running],
+		[running, autoMode],
 	);
 
 	const sidebar = (
@@ -667,10 +748,25 @@ export function WorkspaceScreen({
 							{activeTitle}
 						</h1>
 					</div>
-					<span className="flex shrink-0 items-center gap-1.5 text-[12px] text-muted-foreground">
-						<GitBranch className="size-3.5" aria-hidden />
-						Not connected
-					</span>
+					<div className="flex shrink-0 items-center gap-2">
+						{autoMode ? (
+							<div className="flex items-center gap-1.5 rounded-md border border-primary/60 bg-primary/10 px-2 py-0.5 text-[11px] text-foreground">
+								<span className="font-medium">Auto</span>
+								<button
+									type="button"
+									disabled={running}
+									onClick={() => void turnOffAuto()}
+									className="rounded-sm underline underline-offset-2 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-60"
+								>
+									Turn off
+								</button>
+							</div>
+						) : null}
+						<span className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
+							<GitBranch className="size-3.5" aria-hidden />
+							Not connected
+						</span>
+					</div>
 				</header>
 
 				<div
@@ -691,6 +787,7 @@ export function WorkspaceScreen({
 						onApprove={(requestId) => decideApproval(requestId, "approved")}
 						onReject={(requestId) => decideApproval(requestId, "rejected")}
 						onAnswerQuestion={answerQuestion}
+						onPlanDecision={decidePlan}
 					/>
 				</div>
 

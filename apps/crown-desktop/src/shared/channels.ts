@@ -23,6 +23,7 @@ export const ENGINE_REQUEST_CHANNELS = {
 	setModel: "crown:engine:set-model",
 	approve: "crown:engine:approve",
 	reject: "crown:engine:reject",
+	planDecision: "crown:engine:plan-decision",
 	answerQuestion: "crown:engine:answer-question",
 	githubSignIn: "crown:engine:github-sign-in",
 	githubSignOut: "crown:engine:github-sign-out",

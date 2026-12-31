@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BrowserWindow, utilityProcess } from "electron";
+import type { PlanDecision, PlanDecisionResult } from "../shared/api";
 import { ENGINE_EVENT_CHANNELS } from "../shared/channels";
 import type {
 	EngineEventMessage,
@@ -21,8 +22,16 @@ interface PendingRequest {
 	reject: (error: Error) => void;
 }
 
+export interface PlanDecisionInput {
+	planId: string;
+	decision: PlanDecision;
+	comment?: string;
+}
+
 export interface EngineBridge {
 	request(method: EngineRequestMethod, args: unknown): Promise<unknown>;
+	/** Ignores a decision unless it matches the plan waiting for review. */
+	decidePlan(input: PlanDecisionInput): Promise<PlanDecisionResult>;
 	/** Reject every waiting approval when the window closes or its renderer is gone. */
 	cancelPendingApprovals(): void;
 	dispose(): void;
@@ -56,6 +65,8 @@ export function startEngineBridge(): EngineBridge {
 	});
 	let disposed = false;
 	const pending = new Map<number, PendingRequest>();
+	// Plan waiting for review, keyed by session. Main ignores stale decisions.
+	const waitingPlans = new Map<string, string>();
 	let nextId = 1;
 	let resolveReady: () => void = () => undefined;
 	let rejectReady: (error: Error) => void = () => undefined;
@@ -109,6 +120,18 @@ export function startEngineBridge(): EngineBridge {
 		}
 		if (message.kind === "event") {
 			const event = message as EngineEventMessage;
+			if (event.name === "planProposed") {
+				const parsed = engineEventSchemas.planProposed.safeParse(event.payload);
+				if (parsed.success) {
+					waitingPlans.set(parsed.data.sessionId, parsed.data.planId);
+				}
+			}
+			if (event.name === "turnStarted") {
+				const payload = event.payload as { sessionId?: unknown } | null;
+				if (typeof payload?.sessionId === "string") {
+					waitingPlans.delete(payload.sessionId);
+				}
+			}
 			broadcastEvent(event.name, event.payload);
 		}
 	};
@@ -131,31 +154,56 @@ export function startEngineBridge(): EngineBridge {
 		child.postMessage(message);
 	};
 
-	return {
-		async request(method, args) {
-			await Promise.race([
-				readyPromise,
-				new Promise<never>((_, reject) =>
-					setTimeout(
-						() => reject(new Error("The engine took too long to start.")),
-						READY_TIMEOUT_MS,
-					),
+	const request: EngineBridge["request"] = async (method, args) => {
+		if (method === "abort") {
+			const payload = args as { sessionId?: unknown } | null;
+			if (typeof payload?.sessionId === "string") {
+				waitingPlans.delete(payload.sessionId);
+			}
+		}
+		await Promise.race([
+			readyPromise,
+			new Promise<never>((_, reject) =>
+				setTimeout(
+					() => reject(new Error("The engine took too long to start.")),
+					READY_TIMEOUT_MS,
 				),
-			]);
-			const id = nextId++;
-			return await new Promise<unknown>((resolve, reject) => {
-				pending.set(id, { resolve, reject });
-				try {
-					post({ kind: "request", id, method, args });
-				} catch (error) {
-					pending.delete(id);
-					reject(error instanceof Error ? error : new Error(String(error)));
-					return;
-				}
-			});
+			),
+		]);
+		const id = nextId++;
+		return await new Promise<unknown>((resolve, reject) => {
+			pending.set(id, { resolve, reject });
+			try {
+				post({ kind: "request", id, method, args });
+			} catch (error) {
+				pending.delete(id);
+				reject(error instanceof Error ? error : new Error(String(error)));
+				return;
+			}
+		});
+	};
+
+	return {
+		request,
+
+		async decidePlan(input) {
+			const sessionId = [...waitingPlans.entries()].find(
+				([, planId]) => planId === input.planId,
+			)?.[0];
+			if (!sessionId) {
+				return { accepted: false };
+			}
+			// Claim the plan before awaiting, so a double click is ignored.
+			waitingPlans.delete(sessionId);
+			const result = (await request(
+				"planDecision",
+				input,
+			)) as PlanDecisionResult;
+			return result;
 		},
 
 		cancelPendingApprovals() {
+			waitingPlans.clear();
 			if (disposed) {
 				return;
 			}
@@ -171,6 +219,7 @@ export function startEngineBridge(): EngineBridge {
 				return;
 			}
 			disposed = true;
+			waitingPlans.clear();
 			failAll("Crown is closing.");
 			try {
 				child.postMessage({ kind: "shutdown" });

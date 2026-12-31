@@ -29,6 +29,11 @@ export const submitPlanInputSchema = z.strictObject({
 	verification: z.string().trim().min(1).max(2_000),
 });
 export const planIdSchema = z.string().min(1).max(128);
+export const planDecisionSchema = z.strictObject({
+	planId: planIdSchema,
+	decision: z.enum(["reject", "approve", "approve_auto"]),
+	comment: z.string().max(2_000).optional(),
+});
 
 export const saveProviderKeySchema = z.strictObject({
 	providerId: providerIdSchema,
@@ -84,6 +89,7 @@ export const engineRequestSchemas = {
 		sessionId: sessionIdSchema,
 		requestId: z.string().min(1).max(128),
 	}),
+	planDecision: planDecisionSchema,
 	answerQuestion: z.strictObject({
 		sessionId: sessionIdSchema,
 		requestId: z.string().min(1).max(128),

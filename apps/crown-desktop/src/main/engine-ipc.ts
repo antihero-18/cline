@@ -14,6 +14,7 @@ const ACTIVE_METHODS: EngineRequestMethod[] = [
 	"setMode",
 	"approve",
 	"reject",
+	"planDecision",
 	"answerQuestion",
 ];
 
@@ -22,6 +23,15 @@ export function registerEngineIpc(bridge: EngineBridge): void {
 		const channel = ENGINE_REQUEST_CHANNELS[method];
 		ipcMain.handle(channel, async (_event, input: unknown) => {
 			const args = engineRequestSchemas[method].parse(input);
+			if (method === "planDecision") {
+				return await bridge.decidePlan(
+					args as {
+						planId: string;
+						decision: "reject" | "approve" | "approve_auto";
+						comment?: string;
+					},
+				);
+			}
 			return await bridge.request(method, args);
 		});
 	}

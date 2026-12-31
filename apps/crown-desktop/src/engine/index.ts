@@ -1,5 +1,5 @@
 import { applyCrownDataEnvironment } from "../main/paths";
-import type { ModelSelection, SessionMode } from "../shared/api";
+import type { ModelSelection, PlanDecision, SessionMode } from "../shared/api";
 import type {
 	EngineToMainMessage,
 	MainToEngineMessage,
@@ -84,6 +84,12 @@ async function dispatch(
 		case "reject":
 			engine.reject(args.sessionId as string, args.requestId as string);
 			return null;
+		case "planDecision":
+			return await engine.planDecision(
+				args.planId as string,
+				args.decision as PlanDecision,
+				typeof args.comment === "string" ? args.comment : undefined,
+			);
 		case "answerQuestion":
 			engine.answerQuestion(
 				args.sessionId as string,

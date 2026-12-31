@@ -1,4 +1,4 @@
-import type { ChatMessage } from "@shared/api";
+import type { ChatMessage, PlanDecision } from "@shared/api";
 import ReactMarkdown from "react-markdown";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { PlanCard } from "@/components/PlanCard";
@@ -25,6 +25,11 @@ interface ChatTranscriptProps {
 	onApprove: (requestId: string) => Promise<void> | void;
 	onReject: (requestId: string) => Promise<void> | void;
 	onAnswerQuestion: (requestId: string, answer: string) => Promise<void> | void;
+	onPlanDecision: (
+		planId: string,
+		decision: PlanDecision,
+		comment?: string,
+	) => Promise<boolean> | boolean;
 }
 
 export function ChatTranscript({
@@ -40,6 +45,7 @@ export function ChatTranscript({
 	onApprove,
 	onReject,
 	onAnswerQuestion,
+	onPlanDecision,
 }: ChatTranscriptProps) {
 	if (loading) {
 		return (
@@ -175,6 +181,8 @@ export function ChatTranscript({
 										key={entry.planId}
 										entry={entry}
 										running={running}
+										folder={projectPath}
+										onDecision={onPlanDecision}
 									/>
 								))}
 							</div>

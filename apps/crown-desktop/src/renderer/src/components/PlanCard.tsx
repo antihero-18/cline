@@ -1,6 +1,6 @@
 import { motion, useReducedMotion } from "motion/react";
 import { useId, useState } from "react";
-import type { ChatPlanEntry } from "../../../shared/api";
+import type { ChatPlanEntry, PlanDecision } from "../../../shared/api";
 import { cn } from "../lib/cn";
 import {
 	hiddenPlanFileCount,
@@ -12,23 +12,65 @@ import { Button } from "./ui/button";
 interface PlanCardProps {
 	entry: ChatPlanEntry;
 	running: boolean;
+	folder: string;
+	onDecision: (
+		planId: string,
+		decision: PlanDecision,
+		comment?: string,
+	) => Promise<boolean> | boolean;
 }
 
-const NOT_WIRED_TIP = "Wired up in the next step";
-// The plan buttons are wired up in the next step.
-const ACTIONS_WIRED = false;
+type Panel = "reject" | "approve" | "auto" | null;
 
 const DISABLED_BUTTON_CLASS = "cursor-not-allowed opacity-60";
 
-export function PlanCard({ entry, running }: PlanCardProps) {
+function planLabel(entry: ChatPlanEntry): string {
+	if (entry.decision === "reject") return "Rejected";
+	if (entry.decision === "approve") return "Approved";
+	if (entry.decision === "approve_auto") return "Approved (auto)";
+	if (entry.superseded) return "Superseded";
+	return "Waiting for review";
+}
+
+export function PlanCard({
+	entry,
+	running,
+	folder,
+	onDecision,
+}: PlanCardProps) {
 	const { plan, superseded } = entry;
 	const [expanded, setExpanded] = useState(false);
+	const [panel, setPanel] = useState<Panel>(null);
+	const [comment, setComment] = useState("");
+	const [submitting, setSubmitting] = useState(false);
 	const headingId = useId();
 	const reduceMotion = useReducedMotion();
-	const disabled = planActionsDisabled(entry, running) || !ACTIONS_WIRED;
+	const disabled = planActionsDisabled(entry, running) || submitting;
 	const disabledButtonClass = cn(disabled && DISABLED_BUTTON_CLASS);
 	const files = visiblePlanFiles(plan.files, expanded);
 	const hidden = hiddenPlanFileCount(plan.files);
+	const decided = Boolean(entry.decision);
+	const label = planLabel(entry);
+
+	const openPanel = (next: Exclude<Panel, null>) => {
+		if (disabled) return;
+		setComment("");
+		setPanel((current) => (current === next ? null : next));
+	};
+
+	const submit = async (decision: PlanDecision, note?: string) => {
+		if (disabled) return;
+		setSubmitting(true);
+		try {
+			const accepted = await onDecision(entry.planId, decision, note);
+			if (accepted) {
+				setPanel(null);
+				setComment("");
+			}
+		} finally {
+			setSubmitting(false);
+		}
+	};
 
 	return (
 		<motion.section
@@ -45,15 +87,16 @@ export function PlanCard({ entry, running }: PlanCardProps) {
 				>
 					Plan
 				</h2>
-				{superseded ? (
-					<span className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
-						Superseded
-					</span>
-				) : (
-					<span className="rounded-md border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground">
-						Waiting for review
-					</span>
-				)}
+				<span
+					className={cn(
+						"rounded-md border border-border px-2 py-0.5 text-[11px]",
+						decided && entry.decision !== "reject"
+							? "bg-background text-foreground"
+							: "bg-background text-muted-foreground",
+					)}
+				>
+					{label}
+				</span>
 			</div>
 
 			<div className="mt-3 flex min-w-0 flex-col gap-4">
@@ -145,19 +188,20 @@ export function PlanCard({ entry, running }: PlanCardProps) {
 				</section>
 			</div>
 
-			{!superseded ? (
+			{!superseded && !decided ? (
 				<div className="mt-4 border-t border-border pt-3">
 					<div className="flex flex-wrap items-center gap-2">
 						<Button
 							type="button"
 							variant="outline"
 							size="sm"
-							title={NOT_WIRED_TIP}
+							aria-expanded={panel === "reject"}
 							aria-disabled={disabled ? "true" : undefined}
 							className={cn(
 								disabledButtonClass,
 								"border-danger/50 text-danger hover:bg-transparent",
 							)}
+							onClick={() => openPanel("reject")}
 						>
 							Reject
 						</Button>
@@ -165,22 +209,129 @@ export function PlanCard({ entry, running }: PlanCardProps) {
 							type="button"
 							variant="secondary"
 							size="sm"
-							title={NOT_WIRED_TIP}
+							aria-expanded={panel === "approve"}
 							aria-disabled={disabled ? "true" : undefined}
 							className={disabledButtonClass}
+							onClick={() => openPanel("approve")}
 						>
 							Approve with comment
 						</Button>
 						<Button
 							type="button"
 							size="sm"
-							title={NOT_WIRED_TIP}
+							aria-expanded={panel === "auto"}
 							aria-disabled={disabled ? "true" : undefined}
 							className={disabledButtonClass}
+							onClick={() => openPanel("auto")}
 						>
 							Approve and switch to auto mode
 						</Button>
 					</div>
+
+					{panel === "reject" ? (
+						<div className="mt-3 rounded-lg border border-border bg-background p-3">
+							<label className="block text-[12px] text-muted-foreground">
+								Reason (optional)
+								<input
+									type="text"
+									value={comment}
+									maxLength={2000}
+									onChange={(event) => setComment(event.target.value)}
+									placeholder="Tell Connor what to change"
+									className="mt-1 block h-8 w-full rounded-md border border-border bg-surface px-2 text-[13px] text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+								/>
+							</label>
+							<div className="mt-2 flex flex-wrap items-center gap-2">
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									disabled={submitting}
+									className="border-danger/50 text-danger hover:bg-transparent"
+									onClick={() =>
+										void submit("reject", comment.trim() || undefined)
+									}
+								>
+									Confirm
+								</Button>
+								<Button
+									type="button"
+									variant="ghost"
+									size="sm"
+									onClick={() => setPanel(null)}
+								>
+									Cancel
+								</Button>
+							</div>
+						</div>
+					) : null}
+
+					{panel === "approve" ? (
+						<div className="mt-3 rounded-lg border border-border bg-background p-3">
+							<label className="block text-[12px] text-muted-foreground">
+								Comment (optional)
+								<input
+									type="text"
+									value={comment}
+									maxLength={2000}
+									onChange={(event) => setComment(event.target.value)}
+									placeholder="Any notes for Connor"
+									className="mt-1 block h-8 w-full rounded-md border border-border bg-surface px-2 text-[13px] text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+								/>
+							</label>
+							<div className="mt-2 flex flex-wrap items-center gap-2">
+								<Button
+									type="button"
+									size="sm"
+									disabled={submitting}
+									onClick={() =>
+										void submit("approve", comment.trim() || undefined)
+									}
+								>
+									Approve
+								</Button>
+								<Button
+									type="button"
+									variant="ghost"
+									size="sm"
+									onClick={() => setPanel(null)}
+								>
+									Cancel
+								</Button>
+							</div>
+						</div>
+					) : null}
+
+					{panel === "auto" ? (
+						<div className="mt-3 rounded-lg border border-border bg-background p-3">
+							<p className="break-words text-[13px] text-foreground">
+								Auto-approve file edits inside{" "}
+								<span className="break-all font-mono text-[12px]">
+									{folder}
+								</span>{" "}
+								for this session?
+							</p>
+							<div className="mt-2 flex flex-wrap items-center gap-2">
+								<Button
+									type="button"
+									size="sm"
+									disabled={submitting}
+									onClick={() => void submit("approve_auto")}
+								>
+									Confirm
+								</Button>
+								<Button
+									type="button"
+									variant="ghost"
+									size="sm"
+									onClick={() => setPanel(null)}
+								>
+									Cancel
+								</Button>
+							</div>
+						</div>
+					) : null}
+
 					<p className="mt-2 text-[12px] leading-[1.5] text-muted-foreground">
 						Auto mode only auto-approves file edits inside this project.
 						Commands, network and GitHub still ask.

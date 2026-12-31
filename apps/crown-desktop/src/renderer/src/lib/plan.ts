@@ -1,6 +1,7 @@
 import type {
 	ChatMessage,
 	ChatPlanEntry,
+	PlanDecision,
 	ProposedPlan,
 } from "../../../shared/api";
 
@@ -59,10 +60,37 @@ export function supersedeAllPlans(messages: ChatMessage[]): ChatMessage[] {
 }
 
 export function planActionsDisabled(
-	entry: Pick<ChatPlanEntry, "superseded">,
+	entry: Pick<ChatPlanEntry, "superseded" | "decision">,
 	running: boolean,
 ): boolean {
-	return entry.superseded || running;
+	return entry.superseded || Boolean(entry.decision) || running;
+}
+
+/** Marks the plan with the user's decision. Unknown plan ids are left alone. */
+export function setPlanDecision(
+	messages: ChatMessage[],
+	planId: string,
+	decision: PlanDecision,
+): ChatMessage[] {
+	return messages.map((message) => {
+		const plans = message.plans;
+		if (!plans?.some((entry) => entry.planId === planId)) {
+			return message;
+		}
+		return {
+			...message,
+			plans: plans.map((entry) =>
+				entry.planId === planId ? { ...entry, decision } : entry,
+			),
+		};
+	});
+}
+
+/** True when a turn still holds a plan with no decision. */
+export function hasOpenPlan(messages: ChatMessage[]): boolean {
+	return messages.some((message) =>
+		message.plans?.some((entry) => !entry.superseded && !entry.decision),
+	);
 }
 
 export function visiblePlanFiles(

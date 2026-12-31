@@ -97,10 +97,19 @@ export interface ProposedPlan {
 	verification: string;
 }
 
+export type PlanDecision = "reject" | "approve" | "approve_auto";
+
 export interface ChatPlanEntry {
 	planId: string;
 	plan: ProposedPlan;
 	superseded: boolean;
+	decision?: PlanDecision;
+}
+
+export interface PlanDecisionResult {
+	accepted: boolean;
+	decision?: PlanDecision;
+	message?: string;
 }
 
 export interface ChatTurnModel {
@@ -211,6 +220,11 @@ export interface CrownApi {
 	setMode(sessionId: string, mode: SessionMode): Promise<void>;
 	approve(sessionId: string, requestId: string): Promise<void>;
 	reject(sessionId: string, requestId: string): Promise<void>;
+	planDecision(
+		planId: string,
+		decision: PlanDecision,
+		comment?: string,
+	): Promise<PlanDecisionResult>;
 	answerQuestion(
 		sessionId: string,
 		requestId: string,
