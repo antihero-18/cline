@@ -1,6 +1,7 @@
 import type { ChatMessage } from "@shared/api";
 import ReactMarkdown from "react-markdown";
 import { ApprovalCard } from "@/components/ApprovalCard";
+import { PlanCard } from "@/components/PlanCard";
 import { QuestionCard } from "@/components/QuestionCard";
 import { ToolActivity } from "@/components/ToolActivity";
 import { Button } from "@/components/ui/button";
@@ -68,6 +69,7 @@ export function ChatTranscript({
 				(message.tools?.length ?? 0) > 0 ||
 				(message.approvals?.length ?? 0) > 0 ||
 				(message.questions?.length ?? 0) > 0 ||
+				(message.plans?.length ?? 0) > 0 ||
 				Boolean(message.model)
 			);
 		}
@@ -164,6 +166,17 @@ export function ChatTranscript({
 						{message.text.trim() ? (
 							<div className="chat-markdown text-[14px] leading-[1.55] text-foreground">
 								<ReactMarkdown>{message.text}</ReactMarkdown>
+							</div>
+						) : null}
+						{message.plans && message.plans.length > 0 ? (
+							<div className="flex flex-col gap-2">
+								{message.plans.map((entry) => (
+									<PlanCard
+										key={entry.planId}
+										entry={entry}
+										running={running}
+									/>
+								))}
 							</div>
 						) : null}
 					</div>

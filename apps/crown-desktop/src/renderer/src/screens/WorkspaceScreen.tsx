@@ -6,6 +6,7 @@ import type {
 	ChatTurnModel,
 	ModelSelection,
 	ProjectSession,
+	ProposedPlan,
 	ProviderKeyStatus,
 	ProviderModels,
 	RecentProject,
@@ -17,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatTranscript } from "@/components/ChatTranscript";
 import { Button } from "@/components/ui/button";
 import { WorkspaceSidebar } from "@/components/WorkspaceSidebar";
+import { addPlanToTurn, supersedeAllPlans } from "@/lib/plan";
 import { useMediaQuery } from "@/lib/useMediaQuery";
 
 interface WorkspaceScreenProps {
@@ -410,6 +412,19 @@ export function WorkspaceScreen({
 				return;
 			}
 
+			if (type === "planProposed") {
+				if (sessionId !== activeSessionRef.current) return;
+				if (!streamingIdRef.current) {
+					streamingIdRef.current = `stream-${Date.now()}`;
+				}
+				const id = streamingIdRef.current;
+				const planId = String(data.planId ?? "");
+				if (!planId) return;
+				const plan = data.plan as ProposedPlan;
+				setMessages((prev) => addPlanToTurn(prev, id, planId, plan));
+				return;
+			}
+
 			if (type === "error") {
 				if (sessionId && sessionId !== activeSessionRef.current) return;
 				setError(String(data.message ?? "Connor hit an error."));
@@ -460,7 +475,7 @@ export function WorkspaceScreen({
 			nearBottomRef.current = true;
 			setRunning(true);
 			setMessages((prev) => [
-				...prev,
+				...supersedeAllPlans(prev),
 				{ id: `user-${Date.now()}`, role: "user", text },
 				{ id: streamId, role: "assistant", text: "", tools: [] },
 			]);

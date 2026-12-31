@@ -97,6 +97,12 @@ export interface ProposedPlan {
 	verification: string;
 }
 
+export interface ChatPlanEntry {
+	planId: string;
+	plan: ProposedPlan;
+	superseded: boolean;
+}
+
 export interface ChatTurnModel {
 	providerId: ProviderId;
 	providerLabel: string;
@@ -112,6 +118,7 @@ export interface ChatMessage {
 	model?: ChatTurnModel;
 	approvals?: ChatApproval[];
 	questions?: ChatQuestion[];
+	plans?: ChatPlanEntry[];
 }
 
 export type EngineEvent =

@@ -3,8 +3,9 @@
 		"target": "ES2022",
 		"module": "ESNext",
 		"moduleResolution": "Bundler",
-		"lib": ["ES2023"],
+		"lib": ["ES2023", "DOM", "DOM.Iterable"],
 		"types": ["node", "bun"],
+		"jsx": "react-jsx",
 		"strict": true,
 		"noUncheckedIndexedAccess": true,
 		"noEmit": true,
@@ -19,6 +20,7 @@
 		"src/main/**/*.ts",
 		"src/preload/**/*.ts",
 		"src/shared/**/*.ts",
-		"test/**/*.ts"
+		"test/**/*.ts",
+		"test/**/*.tsx"
 	]
 }
