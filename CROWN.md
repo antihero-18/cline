@@ -6,6 +6,12 @@ If the two files disagree: the repo's `AGENTS.md` wins on toolchain and package 
 
 ---
 
+# Setup
+
+At the start of every session, run `bun install` and `bun run build:sdk` before any tests or typecheck.
+
+---
+
 # RULES
 
 ## 1. Prime directive
