@@ -12,8 +12,15 @@ import type {
 	ProviderModels,
 	RecentProject,
 	SessionMode,
+	TurnPhase,
 } from "@shared/api";
 import { engineEventSchemas } from "@shared/ipc";
+import {
+	type ProviderId,
+	supportsThinkingLevel,
+	THINKING_LEVELS,
+	type ThinkingLevel,
+} from "@shared/providers";
 import { GitBranch, Menu } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChatTranscript } from "@/components/ChatTranscript";
@@ -25,6 +32,7 @@ import {
 	setPlanDecision,
 	supersedeAllPlans,
 } from "@/lib/plan";
+import type { TurnPhaseState } from "@/lib/turn-status";
 import { useMediaQuery } from "@/lib/useMediaQuery";
 
 interface WorkspaceScreenProps {
@@ -106,6 +114,9 @@ export function WorkspaceScreen({
 	const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
 	const [messages, setMessages] = useState<ChatMessage[]>([]);
 	const [selection, setSelection] = useState<ModelSelection | null>(null);
+	const [thinkingLevels, setThinkingLevels] = useState<
+		Record<string, ThinkingLevel>
+	>({});
 	const [mode, setMode] = useState<SessionMode>("plan");
 	const [autoMode, setAutoMode] = useState(false);
 	const [input, setInput] = useState("");
@@ -113,6 +124,8 @@ export function WorkspaceScreen({
 	const [loading, setLoading] = useState(true);
 	const [loadingSession, setLoadingSession] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [turnPhase, setTurnPhase] = useState<TurnPhaseState | null>(null);
+	const [activityTick, setActivityTick] = useState(0);
 	const [sidebarOpen, setSidebarOpen] = useState(false);
 
 	const activeSessionRef = useRef<string | null>(null);
@@ -166,6 +179,8 @@ export function WorkspaceScreen({
 		setRunning(false);
 		setMode("plan");
 		setAutoMode(false);
+		setTurnPhase(null);
+		setActivityTick(0);
 		setLoading(true);
 		Promise.all([
 			window.crown.listModels(),
@@ -185,6 +200,12 @@ export function WorkspaceScreen({
 					setSelection({
 						providerId: provider.providerId,
 						modelId: provider.defaultModelId,
+						...(supportsThinkingLevel(
+							provider.providerId,
+							provider.defaultModelId,
+						)
+							? { thinkingLevel: "low" as const }
+							: {}),
 					});
 				} else {
 					setSelection(null);
@@ -221,6 +242,8 @@ export function WorkspaceScreen({
 		setError(null);
 		setMode("plan");
 		setAutoMode(false);
+		setTurnPhase(null);
+		setActivityTick(0);
 		setSidebarOpen(false);
 	}, [running, autoMode]);
 
@@ -258,6 +281,26 @@ export function WorkspaceScreen({
 			const sessionId =
 				typeof data.sessionId === "string" ? data.sessionId : undefined;
 
+			if (type === "turnPhase") {
+				if (sessionId && sessionId !== activeSessionRef.current) return;
+				const nextPhase = String(data.phase ?? "") as TurnPhase;
+				if (!nextPhase) return;
+				setTurnPhase({
+					phase: nextPhase,
+					...(typeof data.modelId === "string"
+						? { modelId: data.modelId }
+						: {}),
+					...(typeof data.modelName === "string"
+						? { modelName: data.modelName }
+						: {}),
+					...(typeof data.toolName === "string"
+						? { toolName: data.toolName }
+						: {}),
+				});
+				setActivityTick((count) => count + 1);
+				return;
+			}
+
 			if (type === "turnStarted") {
 				if (sessionId && sessionId !== activeSessionRef.current) return;
 				const model: ChatTurnModel = {
@@ -280,6 +323,7 @@ export function WorkspaceScreen({
 				if (sessionId !== activeSessionRef.current) return;
 				const text = typeof data.text === "string" ? data.text : "";
 				if (!text) return;
+				setActivityTick((count) => count + 1);
 				if (!streamingIdRef.current) {
 					streamingIdRef.current = `stream-${Date.now()}`;
 				}
@@ -305,6 +349,7 @@ export function WorkspaceScreen({
 				const id = streamingIdRef.current;
 				const callId = String(data.callId ?? "");
 				if (!callId) return;
+				setActivityTick((count) => count + 1);
 				const tool: ChatToolActivity = {
 					callId,
 					toolName: String(data.toolName ?? "tool"),
@@ -340,6 +385,7 @@ export function WorkspaceScreen({
 				const id = streamingIdRef.current;
 				const callId = String(data.callId ?? "");
 				if (!id || !callId) return;
+				setActivityTick((count) => count + 1);
 				const isError = data.isError === true;
 				setMessages((prev) =>
 					updateStreamTool(prev, id, callId, (tool) => ({
@@ -360,6 +406,7 @@ export function WorkspaceScreen({
 				const id = streamingIdRef.current;
 				const requestId = String(data.requestId ?? "");
 				if (!requestId) return;
+				setActivityTick((count) => count + 1);
 				const approval: ChatApproval = {
 					requestId,
 					toolName: String(data.toolName ?? "tool"),
@@ -399,6 +446,7 @@ export function WorkspaceScreen({
 				const requestId = String(data.requestId ?? "");
 				const questionText = String(data.question ?? "");
 				if (!requestId || !questionText) return;
+				setActivityTick((count) => count + 1);
 				const options = Array.isArray(data.options)
 					? data.options.map(String)
 					: undefined;
@@ -440,6 +488,7 @@ export function WorkspaceScreen({
 				const id = streamingIdRef.current;
 				const planId = String(data.planId ?? "");
 				if (!planId) return;
+				setActivityTick((count) => count + 1);
 				const plan = data.plan as ProposedPlan;
 				setMessages((prev) => addPlanToTurn(prev, id, planId, plan));
 				return;
@@ -448,12 +497,15 @@ export function WorkspaceScreen({
 			if (type === "error") {
 				if (sessionId && sessionId !== activeSessionRef.current) return;
 				setError(String(data.message ?? "Connor hit an error."));
+				setTurnPhase({ phase: "error" });
+				setActivityTick((count) => count + 1);
 				return;
 			}
 
 			if (type === "turnFinished") {
 				if (sessionId !== activeSessionRef.current) return;
 				setRunning(false);
+				setTurnPhase(null);
 				void refreshSessions();
 			}
 		});
@@ -494,6 +546,8 @@ export function WorkspaceScreen({
 			streamingIdRef.current = streamId;
 			nearBottomRef.current = true;
 			setRunning(true);
+			setTurnPhase({ phase: "connecting", modelId: selection.modelId });
+			setActivityTick((count) => count + 1);
 			setMessages((prev) => [
 				...supersedeAllPlans(prev),
 				{ id: `user-${Date.now()}`, role: "user", text },
@@ -622,13 +676,18 @@ export function WorkspaceScreen({
 					{ id: streamId, role: "assistant", text: "", tools: [] },
 				]);
 				setRunning(true);
+				setTurnPhase({
+					phase: "connecting",
+					...(selection ? { modelId: selection.modelId } : {}),
+				});
+				setActivityTick((count) => count + 1);
 				return true;
 			} catch (err) {
 				setError(errorMessage(err));
 				return false;
 			}
 		},
-		[running],
+		[running, selection],
 	);
 
 	const stop = useCallback(async () => {
@@ -644,6 +703,8 @@ export function WorkspaceScreen({
 			setError(errorMessage(err));
 		} finally {
 			setRunning(false);
+			setTurnPhase(null);
+			setActivityTick(0);
 		}
 	}, []);
 
@@ -661,6 +722,8 @@ export function WorkspaceScreen({
 			}
 			activeSessionRef.current = sessionId;
 			setAutoMode(false);
+			setTurnPhase(null);
+			setActivityTick(0);
 			streamingIdRef.current = null;
 			nearBottomRef.current = true;
 			setActiveSessionId(sessionId);
@@ -782,8 +845,11 @@ export function WorkspaceScreen({
 						error={error}
 						noApiKey={!loading && !hasApiKey}
 						projectPath={project.path}
+						turnPhase={turnPhase}
+						activityTick={activityTick}
 						onOpenSettings={onOpenSettings}
 						onPrompt={(prompt) => void sendMessage(prompt)}
+						onStop={() => void stop()}
 						onApprove={(requestId) => decideApproval(requestId, "approved")}
 						onReject={(requestId) => decideApproval(requestId, "rejected")}
 						onAnswerQuestion={answerQuestion}
@@ -860,9 +926,14 @@ export function WorkspaceScreen({
 											(item) => item.providerId === providerId,
 										);
 										if (provider && modelId) {
+											const providerKey = provider.providerId as ProviderId;
+											const level = supportsThinkingLevel(providerKey, modelId)
+												? (thinkingLevels[`${providerKey}:${modelId}`] ?? "low")
+												: undefined;
 											setSelection({
-												providerId: provider.providerId,
+												providerId: providerKey,
 												modelId,
+												...(level ? { thinkingLevel: level } : {}),
 											});
 										}
 									}}
@@ -886,6 +957,32 @@ export function WorkspaceScreen({
 										</optgroup>
 									))}
 								</select>
+								{selection &&
+								supportsThinkingLevel(
+									selection.providerId,
+									selection.modelId,
+								) ? (
+									<select
+										aria-label="Thinking level"
+										title="Thinking level"
+										value={selection.thinkingLevel ?? "low"}
+										disabled={running}
+										onChange={(event) => {
+											const level = event.target.value as ThinkingLevel;
+											const key = `${selection.providerId}:${selection.modelId}`;
+											setThinkingLevels((prev) => ({ ...prev, [key]: level }));
+											setSelection({ ...selection, thinkingLevel: level });
+										}}
+										className="h-8 rounded-lg border border-border bg-surface px-2 text-[12px] text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:opacity-60"
+									>
+										{THINKING_LEVELS.map((level) => (
+											<option key={level} value={level}>
+												{level[0]?.toUpperCase()}
+												{level.slice(1)}
+											</option>
+										))}
+									</select>
+								) : null}
 							</div>
 							{running ? (
 								<Button

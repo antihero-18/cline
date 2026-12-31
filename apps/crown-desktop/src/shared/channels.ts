@@ -30,6 +30,7 @@ export const ENGINE_REQUEST_CHANNELS = {
 } as const;
 
 export const ENGINE_EVENT_CHANNELS = {
+	turnPhase: "crown:engine:event:turn-phase",
 	turnStarted: "crown:engine:event:turn-started",
 	textDelta: "crown:engine:event:text-delta",
 	toolStarted: "crown:engine:event:tool-started",

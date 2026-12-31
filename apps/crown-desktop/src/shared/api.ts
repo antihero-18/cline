@@ -1,4 +1,4 @@
-import type { ProviderId } from "./providers";
+import type { ProviderId, ThinkingLevel } from "./providers";
 
 export type ThemePreference = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
@@ -62,6 +62,7 @@ export interface OpenedProject {
 export interface ModelSelection {
 	providerId: ProviderId;
 	modelId: string;
+	thinkingLevel?: ThinkingLevel;
 }
 
 export interface ChatToolActivity {
@@ -130,7 +131,24 @@ export interface ChatMessage {
 	plans?: ChatPlanEntry[];
 }
 
+export type TurnPhase =
+	| "connecting"
+	| "thinking"
+	| "writing"
+	| "tool"
+	| "waiting_approval"
+	| "done"
+	| "error";
+
 export type EngineEvent =
+	| {
+			type: "turnPhase";
+			sessionId: string;
+			phase: TurnPhase;
+			modelId?: string;
+			modelName?: string;
+			toolName?: string;
+	  }
 	| {
 			type: "turnStarted";
 			sessionId: string;

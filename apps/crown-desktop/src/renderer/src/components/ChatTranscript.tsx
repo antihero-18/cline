@@ -4,7 +4,9 @@ import { ApprovalCard } from "@/components/ApprovalCard";
 import { PlanCard } from "@/components/PlanCard";
 import { QuestionCard } from "@/components/QuestionCard";
 import { ToolActivity } from "@/components/ToolActivity";
+import { TurnStatus } from "@/components/TurnStatus";
 import { Button } from "@/components/ui/button";
+import type { TurnPhaseState } from "@/lib/turn-status";
 
 export const EMPTY_PROMPTS = [
 	"Explain this project",
@@ -20,8 +22,11 @@ interface ChatTranscriptProps {
 	error: string | null;
 	noApiKey: boolean;
 	projectPath: string;
+	turnPhase: TurnPhaseState | null;
+	activityTick: number;
 	onOpenSettings: () => void;
 	onPrompt: (prompt: string) => void;
+	onStop: () => void;
 	onApprove: (requestId: string) => Promise<void> | void;
 	onReject: (requestId: string) => Promise<void> | void;
 	onAnswerQuestion: (requestId: string, answer: string) => Promise<void> | void;
@@ -40,8 +45,11 @@ export function ChatTranscript({
 	error,
 	noApiKey,
 	projectPath,
+	turnPhase,
+	activityTick,
 	onOpenSettings,
 	onPrompt,
+	onStop,
 	onApprove,
 	onReject,
 	onAnswerQuestion,
@@ -190,15 +198,12 @@ export function ChatTranscript({
 					</div>
 				),
 			)}
-			{running ? (
-				<div
-					className="flex items-center gap-2 text-[13px] text-muted-foreground"
-					aria-live="polite"
-				>
-					<span className="size-1.5 rounded-full bg-primary motion-safe:animate-pulse" />
-					Connor is working…
-				</div>
-			) : null}
+			<TurnStatus
+				running={running}
+				state={turnPhase}
+				activityTick={activityTick}
+				onStop={onStop}
+			/>
 			{error ? (
 				<p role="alert" className="text-[13px] text-danger">
 					{error}

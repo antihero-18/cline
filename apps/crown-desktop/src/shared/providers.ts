@@ -1,5 +1,31 @@
 export type ProviderId = "anthropic" | "openai-native" | "gemini" | "nvidia";
 
+export type ThinkingLevel = "low" | "medium" | "high";
+
+export const THINKING_LEVELS: readonly ThinkingLevel[] = [
+	"low",
+	"medium",
+	"high",
+];
+
+/**
+ * Gemini 3 and 4 families accept a thinking level. Other models do not show
+ * the setting and keep their own default.
+ */
+export function supportsThinkingLevel(
+	providerId: ProviderId,
+	modelId: string,
+): boolean {
+	return providerId === "gemini" && /^gemini-(3|4)([.-]|$)/i.test(modelId);
+}
+
+export function defaultThinkingLevel(
+	providerId: ProviderId,
+	modelId: string,
+): ThinkingLevel | undefined {
+	return supportsThinkingLevel(providerId, modelId) ? "low" : undefined;
+}
+
 export interface CrownProvider {
 	id: ProviderId;
 	label: string;

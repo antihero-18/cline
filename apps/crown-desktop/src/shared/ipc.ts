@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { ProposedPlan, ResolvedTheme, ThemePreference } from "./api";
 import { CROWN_PROVIDER_IDS } from "./providers";
 
+export const thinkingLevelSchema = z.enum(["low", "medium", "high"]);
+
 export const themePreferenceSchema = z.enum(["system", "light", "dark"]);
 export const resolvedThemeSchema = z.enum(["light", "dark"]);
 export const projectPathSchema = z.string().min(1).max(4096);
@@ -18,6 +20,7 @@ export const apiKeySchema = z
 export const modelSelectionSchema = z.strictObject({
 	providerId: providerIdSchema,
 	modelId: z.string().min(1).max(256),
+	thinkingLevel: thinkingLevelSchema.optional(),
 });
 
 // Plan proposal input and event. Limits stop a runaway model from flooding the UI.
@@ -47,6 +50,7 @@ export const createSessionPayloadSchema = z.strictObject({
 	projectPath: projectPathSchema,
 	providerId: providerIdSchema.optional(),
 	modelId: z.string().min(1).max(256).optional(),
+	thinkingLevel: thinkingLevelSchema.optional(),
 	mode: z.enum(["plan", "act"]).optional(),
 });
 export const sendPayloadSchema = z
@@ -55,11 +59,18 @@ export const sendPayloadSchema = z
 		text: z.string().min(1).max(200_000),
 		providerId: providerIdSchema.optional(),
 		modelId: z.string().min(1).max(256).optional(),
+		thinkingLevel: thinkingLevelSchema.optional(),
 	})
 	.refine(
 		(value) =>
 			(value.providerId === undefined) === (value.modelId === undefined),
 		{ message: "Model selection is incomplete." },
+	)
+	.refine(
+		(value) =>
+			value.thinkingLevel === undefined ||
+			(value.providerId !== undefined && value.modelId !== undefined),
+		{ message: "Thinking level needs a model selection." },
 	);
 
 export type { ThemePreference, ResolvedTheme };
@@ -103,6 +114,21 @@ export type EngineRequestMethod = keyof typeof engineRequestSchemas;
 
 // Engine events sent from main to the renderer.
 export const engineEventSchemas = {
+	turnPhase: z.strictObject({
+		sessionId: sessionIdSchema,
+		phase: z.enum([
+			"connecting",
+			"thinking",
+			"writing",
+			"tool",
+			"waiting_approval",
+			"done",
+			"error",
+		]),
+		modelId: z.string().min(1).max(256).optional(),
+		modelName: z.string().min(1).max(256).optional(),
+		toolName: z.string().min(1).max(128).optional(),
+	}),
 	turnStarted: z.strictObject({
 		sessionId: sessionIdSchema,
 		providerId: providerIdSchema,

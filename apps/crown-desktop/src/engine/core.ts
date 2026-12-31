@@ -30,12 +30,15 @@ import type {
 	ProjectSession,
 	ProposedPlan,
 	SessionMode,
+	TurnPhase,
 } from "../shared/api";
 import { type EngineEventName, submitPlanInputSchema } from "../shared/ipc";
 import {
 	CROWN_PROVIDERS,
 	type ProviderId,
 	pickDefaultModelId,
+	supportsThinkingLevel,
+	type ThinkingLevel,
 } from "../shared/providers";
 import { allTargetsInsideProject } from "./auto-approve";
 import { redactSecrets } from "./redact";
@@ -46,12 +49,24 @@ export type EngineEventSink = (name: EngineEventName, payload: unknown) => void;
 interface SessionModel {
 	providerId: ProviderId;
 	modelId: string;
+	thinkingLevel?: ThinkingLevel;
 }
 
 interface LiveSessionModel extends SessionModel {
 	mode: SessionMode;
 	projectPath: string;
 	autoApprove: boolean;
+}
+
+function resolveThinkingLevel(
+	providerId: ProviderId,
+	modelId: string,
+	requested?: ThinkingLevel,
+): ThinkingLevel | undefined {
+	if (!supportsThinkingLevel(providerId, modelId)) {
+		return undefined;
+	}
+	return requested ?? "low";
 }
 
 interface PendingApproval {
@@ -74,6 +89,7 @@ export interface CrownEngine {
 		projectPath: string;
 		providerId?: string;
 		modelId?: string;
+		thinkingLevel?: ThinkingLevel;
 		mode?: SessionMode;
 	}): Promise<{ sessionId: string }>;
 	send(
@@ -137,6 +153,11 @@ interface ActiveSend {
 	aborted: boolean;
 	silenced: boolean;
 	hadError: boolean;
+	visibleOutput: boolean;
+	modelId?: string;
+	modelName?: string;
+	lastPhase?: TurnPhase;
+	lastPhaseTool?: string;
 	interrupt: () => void;
 }
 
@@ -320,6 +341,47 @@ class CrownEngineImpl implements CrownEngine {
 		console.error(`[engine] ${context}: ${redactSecrets(text)}`);
 	}
 
+	private emptyResponseMessage(sessionId: string): string {
+		const model =
+			this.activeSends.get(sessionId)?.modelId ??
+			this.liveSessions.get(sessionId)?.modelId;
+		return model
+			? `${model} returned an empty response`
+			: "The model returned an empty response";
+	}
+
+	/** Emits one phase change. Repeated deltas keep the same phase. */
+	private emitPhase(
+		sessionId: string,
+		phase: TurnPhase,
+		extras: { toolName?: string } = {},
+	): void {
+		const active = this.activeSends.get(sessionId);
+		if (
+			active &&
+			active.lastPhase === phase &&
+			active.lastPhaseTool === extras.toolName
+		) {
+			return;
+		}
+		if (active) {
+			active.lastPhase = phase;
+			active.lastPhaseTool = extras.toolName;
+		}
+		const live = this.liveSessions.get(sessionId);
+		const modelId = active?.modelId ?? live?.modelId;
+		const modelName = active?.modelName;
+		// Log only the model and the phase, never prompt or response text.
+		console.log(`[engine] phase=${phase} model=${modelId ?? "unknown"}`);
+		this.options.onEvent("turnPhase", {
+			sessionId,
+			phase,
+			...(modelId ? { modelId } : {}),
+			...(modelName ? { modelName } : {}),
+			...(extras.toolName ? { toolName: extras.toolName } : {}),
+		});
+	}
+
 	private handleCoreEvent(event: CoreSessionEvent): void {
 		if (event.type !== "agent_event") {
 			return;
@@ -333,7 +395,16 @@ class CrownEngineImpl implements CrownEngine {
 		const type = agentEvent.type;
 		if (type === "content_start") {
 			const contentType = agentEvent.contentType;
+			if (contentType === "reasoning") {
+				this.emitPhase(sessionId, "thinking");
+				return;
+			}
 			if (contentType === "text" && typeof agentEvent.text === "string") {
+				if (agentEvent.text.length > 0) {
+					const active = this.activeSends.get(sessionId);
+					if (active) active.visibleOutput = true;
+					this.emitPhase(sessionId, "writing");
+				}
 				const messageId =
 					this.currentMessageIds.get(sessionId) ??
 					`msg-${++this.messageCounter}`;
@@ -356,6 +427,9 @@ class CrownEngineImpl implements CrownEngine {
 					typeof agentEvent.toolCallId === "string" && agentEvent.toolCallId
 						? agentEvent.toolCallId
 						: `tool-${++this.toolCounter}`;
+				const active = this.activeSends.get(sessionId);
+				if (active) active.visibleOutput = true;
+				this.emitPhase(sessionId, "tool", { toolName });
 				this.options.onEvent("toolStarted", {
 					sessionId,
 					callId,
@@ -388,6 +462,7 @@ class CrownEngineImpl implements CrownEngine {
 				result: errorText ?? agentEvent.output ?? null,
 				isError: Boolean(errorText),
 			});
+			this.emitPhase(sessionId, "thinking");
 			return;
 		}
 		if (type === "error") {
@@ -405,8 +480,11 @@ class CrownEngineImpl implements CrownEngine {
 					: typeof agentEvent.error === "string" && agentEvent.error.trim()
 						? agentEvent.error
 						: "Connor hit an error during the turn.";
-			const message = redactSecrets(raw);
+			const message = /empty response/i.test(raw)
+				? this.emptyResponseMessage(sessionId)
+				: redactSecrets(raw);
 			this.logError(`turn error (session ${sessionId})`, message);
+			this.emitPhase(sessionId, "error");
 			this.options.onEvent("error", {
 				sessionId,
 				message,
@@ -584,6 +662,7 @@ class CrownEngineImpl implements CrownEngine {
 		projectPath: string;
 		providerId?: string;
 		modelId?: string;
+		thinkingLevel?: ThinkingLevel;
 		mode?: SessionMode;
 	}): Promise<{ sessionId: string }> {
 		const providerId = this.knownProviderId(
@@ -596,6 +675,11 @@ class CrownEngineImpl implements CrownEngine {
 			);
 		}
 		const modelId = input.modelId ?? (await this.defaultModelId(providerId));
+		const thinkingLevel = resolveThinkingLevel(
+			providerId,
+			modelId,
+			input.thinkingLevel,
+		);
 		const mode = input.mode ?? DEFAULT_MODE;
 		const core = await this.getCore();
 		const projectPath = resolve(input.projectPath);
@@ -605,6 +689,7 @@ class CrownEngineImpl implements CrownEngine {
 			config: {
 				providerId,
 				modelId,
+				...(thinkingLevel ? { reasoningEffort: thinkingLevel } : {}),
 				cwd: projectPath,
 				workspaceRoot: projectPath,
 				mode,
@@ -619,6 +704,7 @@ class CrownEngineImpl implements CrownEngine {
 		this.liveSessions.set(result.sessionId, {
 			providerId,
 			modelId,
+			...(thinkingLevel ? { thinkingLevel } : {}),
 			mode,
 			projectPath,
 			autoApprove: false,
@@ -654,6 +740,11 @@ class CrownEngineImpl implements CrownEngine {
 				});
 			}
 		}
+		const active = this.activeSends.get(request.sessionId);
+		if (active) active.visibleOutput = true;
+		this.emitPhase(request.sessionId, "waiting_approval", {
+			toolName: request.toolName,
+		});
 		return new Promise<ToolApprovalResult>((resolve) => {
 			this.pendingApprovals.set(requestId, {
 				sessionId: request.sessionId,
@@ -777,6 +868,9 @@ class CrownEngineImpl implements CrownEngine {
 	): Promise<string> {
 		const requestId = `question-${++this.questionCounter}`;
 		const ownerSessionId = sessionId ?? "";
+		const active = this.activeSends.get(ownerSessionId);
+		if (active) active.visibleOutput = true;
+		this.emitPhase(ownerSessionId, "waiting_approval");
 		return new Promise<string>((resolve) => {
 			this.pendingQuestions.set(requestId, {
 				sessionId: ownerSessionId,
@@ -857,6 +951,9 @@ class CrownEngineImpl implements CrownEngine {
 				sessionId,
 				providerId: target.providerId,
 				modelId: target.modelId,
+				...(target.thinkingLevel
+					? { reasoningEffort: target.thinkingLevel }
+					: {}),
 				cwd: targetPath,
 				workspaceRoot: targetPath,
 				mode,
@@ -871,6 +968,7 @@ class CrownEngineImpl implements CrownEngine {
 		this.liveSessions.set(sessionId, {
 			providerId: target.providerId,
 			modelId: target.modelId,
+			...(target.thinkingLevel ? { thinkingLevel: target.thinkingLevel } : {}),
 			mode,
 			projectPath: targetPath,
 			autoApprove: false,
@@ -883,9 +981,16 @@ class CrownEngineImpl implements CrownEngine {
 		selection?: ModelSelection,
 	): Promise<SessionModel> {
 		if (selection) {
+			const providerId = this.knownProviderId(selection.providerId);
+			const thinkingLevel = resolveThinkingLevel(
+				providerId,
+				selection.modelId,
+				selection.thinkingLevel,
+			);
 			return {
-				providerId: this.knownProviderId(selection.providerId),
+				providerId,
 				modelId: selection.modelId,
+				...(thinkingLevel ? { thinkingLevel } : {}),
 			};
 		}
 		const live = this.liveSessions.get(sessionId);
@@ -901,15 +1006,23 @@ class CrownEngineImpl implements CrownEngine {
 			recordProvider &&
 			this.settings.getProviderSettings(recordProvider.id)?.apiKey?.trim()
 		) {
+			const modelId =
+				record?.model?.trim() || (await this.defaultModelId(recordProvider.id));
+			const thinkingLevel = resolveThinkingLevel(recordProvider.id, modelId);
 			return {
 				providerId: recordProvider.id,
-				modelId:
-					record?.model?.trim() ||
-					(await this.defaultModelId(recordProvider.id)),
+				modelId,
+				...(thinkingLevel ? { thinkingLevel } : {}),
 			};
 		}
 		const providerId = this.defaultSelection().providerId;
-		return { providerId, modelId: await this.defaultModelId(providerId) };
+		const modelId = await this.defaultModelId(providerId);
+		const thinkingLevel = resolveThinkingLevel(providerId, modelId);
+		return {
+			providerId,
+			modelId,
+			...(thinkingLevel ? { thinkingLevel } : {}),
+		};
 	}
 
 	/**
@@ -920,9 +1033,9 @@ class CrownEngineImpl implements CrownEngine {
 	 */
 	private async ensureSessionModel(
 		sessionId: string,
-		providerId: ProviderId,
-		modelId: string,
+		target: SessionModel,
 	): Promise<void> {
+		const { providerId, modelId, thinkingLevel } = target;
 		const stored = this.settings.getProviderSettings(providerId);
 		if (!stored?.apiKey?.trim()) {
 			throw new Error(
@@ -933,7 +1046,8 @@ class CrownEngineImpl implements CrownEngine {
 		if (
 			current &&
 			current.providerId === providerId &&
-			current.modelId === modelId
+			current.modelId === modelId &&
+			current.thinkingLevel === thinkingLevel
 		) {
 			return;
 		}
@@ -955,7 +1069,7 @@ class CrownEngineImpl implements CrownEngine {
 				"Crown could not find the project folder for this session.",
 			);
 		}
-		const target = resolve(projectPath);
+		const targetPath = resolve(projectPath);
 		const mode = current?.mode ?? DEFAULT_MODE;
 		const autoApprove = current?.autoApprove ?? false;
 		if (current) {
@@ -972,11 +1086,12 @@ class CrownEngineImpl implements CrownEngine {
 				sessionId,
 				providerId,
 				modelId,
-				cwd: target,
-				workspaceRoot: target,
+				...(thinkingLevel ? { reasoningEffort: thinkingLevel } : {}),
+				cwd: targetPath,
+				workspaceRoot: targetPath,
 				mode,
 				// Crown extends the engine's standard prompt with Connor's identity.
-				systemPrompt: buildConnorSystemPrompt(target, mode),
+				systemPrompt: buildConnorSystemPrompt(targetPath, mode),
 				enableTools: true,
 				enableSpawnAgent: false,
 				enableAgentTeams: false,
@@ -987,8 +1102,9 @@ class CrownEngineImpl implements CrownEngine {
 		this.liveSessions.set(sessionId, {
 			providerId,
 			modelId,
+			...(thinkingLevel ? { thinkingLevel } : {}),
 			mode,
-			projectPath: target,
+			projectPath: targetPath,
 			autoApprove,
 		});
 	}
@@ -1012,6 +1128,7 @@ class CrownEngineImpl implements CrownEngine {
 			aborted: false,
 			silenced: false,
 			hadError: false,
+			visibleOutput: false,
 			interrupt: settleInterrupt,
 		};
 		this.activeSends.set(sessionId, active);
@@ -1036,21 +1153,24 @@ class CrownEngineImpl implements CrownEngine {
 					return "done";
 				}
 				const target = await this.targetModel(sessionId, selection);
-				await this.ensureSessionModel(
-					sessionId,
-					target.providerId,
-					target.modelId,
-				);
+				active.modelId = target.modelId;
+				await this.ensureSessionModel(sessionId, target);
 				if (active.aborted) {
 					return "done";
 				}
+				const modelName = await this.modelName(
+					target.providerId,
+					target.modelId,
+				);
+				active.modelName = modelName;
 				this.options.onEvent("turnStarted", {
 					sessionId,
 					providerId: target.providerId,
 					providerLabel: providerLabel(target.providerId),
 					modelId: target.modelId,
-					modelName: await this.modelName(target.providerId, target.modelId),
+					modelName,
 				});
+				this.emitPhase(sessionId, "connecting");
 				const session = await core.get(sessionId);
 				const existingTitle = session?.metadata?.title;
 				if (typeof existingTitle !== "string" || !existingTitle.trim()) {
@@ -1087,6 +1207,7 @@ class CrownEngineImpl implements CrownEngine {
 					`request timeout (session ${sessionId}, ${timeoutMs} ms)`,
 					TIMEOUT_MESSAGE,
 				);
+				this.emitPhase(sessionId, "error");
 				this.options.onEvent("error", {
 					sessionId,
 					message: TIMEOUT_MESSAGE,
@@ -1099,8 +1220,12 @@ class CrownEngineImpl implements CrownEngine {
 				return;
 			}
 			if (failure) {
-				const message = redactSecrets(errorMessage(failure));
+				const raw = errorMessage(failure);
+				const message = /empty response/i.test(raw)
+					? this.emptyResponseMessage(sessionId)
+					: redactSecrets(raw);
 				this.logError(`turn failed (session ${sessionId})`, message);
+				this.emitPhase(sessionId, "error");
 				this.options.onEvent("error", {
 					sessionId,
 					message,
@@ -1110,6 +1235,20 @@ class CrownEngineImpl implements CrownEngine {
 					stopReason: "error",
 				});
 				return;
+			}
+			if (!active.visibleOutput && !active.hadError) {
+				const message = this.emptyResponseMessage(sessionId);
+				this.logError(`turn failed (session ${sessionId})`, message);
+				this.emitPhase(sessionId, "error");
+				this.options.onEvent("error", { sessionId, message });
+				this.options.onEvent("turnFinished", {
+					sessionId,
+					stopReason: "error",
+				});
+				return;
+			}
+			if (!active.hadError) {
+				this.emitPhase(sessionId, "done");
 			}
 			this.options.onEvent("turnFinished", {
 				sessionId,

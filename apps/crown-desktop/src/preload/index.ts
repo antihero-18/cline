@@ -98,7 +98,13 @@ const api: CrownApi = {
 		ipcRenderer.invoke(ENGINE_REQUEST_CHANNELS.startSession, {
 			projectPath,
 			...(model
-				? { providerId: model.providerId, modelId: model.modelId }
+				? {
+						providerId: model.providerId,
+						modelId: model.modelId,
+						...(model.thinkingLevel
+							? { thinkingLevel: model.thinkingLevel }
+							: {}),
+					}
 				: {}),
 			...(mode ? { mode } : {}),
 		}) as Promise<{ sessionId: string }>,
@@ -108,7 +114,13 @@ const api: CrownApi = {
 			sessionId,
 			text,
 			...(model
-				? { providerId: model.providerId, modelId: model.modelId }
+				? {
+						providerId: model.providerId,
+						modelId: model.modelId,
+						...(model.thinkingLevel
+							? { thinkingLevel: model.thinkingLevel }
+							: {}),
+					}
 				: {}),
 		}) as Promise<void>,
 

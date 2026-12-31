@@ -5,6 +5,7 @@ import type {
 	MainToEngineMessage,
 } from "../shared/engine-protocol";
 import { type EngineRequestMethod, engineRequestSchemas } from "../shared/ipc";
+import type { ThinkingLevel } from "../shared/providers";
 import { type CrownEngine, createCrownEngine } from "./core";
 import { redactSecrets } from "./redact";
 
@@ -56,6 +57,9 @@ async function dispatch(
 					? { providerId: args.providerId }
 					: {}),
 				...(typeof args.modelId === "string" ? { modelId: args.modelId } : {}),
+				...(typeof args.thinkingLevel === "string"
+					? { thinkingLevel: args.thinkingLevel as ThinkingLevel }
+					: {}),
 				...(args.mode === "plan" || args.mode === "act"
 					? { mode: args.mode as SessionMode }
 					: {}),
@@ -68,6 +72,9 @@ async function dispatch(
 					? {
 							providerId: args.providerId as ModelSelection["providerId"],
 							modelId: args.modelId,
+							...(typeof args.thinkingLevel === "string"
+								? { thinkingLevel: args.thinkingLevel as ThinkingLevel }
+								: {}),
 						}
 					: undefined,
 			);
